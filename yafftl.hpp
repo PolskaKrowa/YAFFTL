@@ -1,5 +1,21 @@
 // yafftl.hpp — Yet Another FFT Library
 //
+// Copyright 2026 Steve Parker
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+//
+// --------------------------------------------------------------------
+//
 // Single-header, power-of-two, mixed-radix (4/8) Cooley-Tukey FFT,
 // generalized into a standalone transform you can use for anything
 // (spectra, convolution, filtering, your own bignum layer, whatever).
@@ -23,19 +39,18 @@
 //             (untwiddle inputs by conj(T_k), conjugated radix-r core).
 // The internal frequency bins are in mixed-radix digit-reversed order; forward
 // and inverse use the same order, so convolution remains valid without a final
-// permutation pass. radix(L) alternates
-// 8/4 by stage size: radix-8 is retained for smaller cache-resident stages,
+// permutation pass. radix(L) alternates 8/4 on small cache-resident stages,
 // while radix-4 is preferred once stages reach 8192 points to reduce twiddle
 // traffic and improve bandwidth (see fft_radix() below). Leaves at L <= 32 are hardcoded
 // codelets: an in-register SIMD dft8 where AVX2+FMA or AVX-512 is available
 // (build with -mavx2 -mfma, or -mavx512f -mavx512dq), scalar otherwise.
 //
-// Threading: opt-in only (Options::threads, default 1). Above
-// Options::parallel_threshold, a level's r row-recursions are fanned out
-// across std::thread instead of run sequentially. Fork/join has real
-// overhead (tens of microseconds), which is why it's off by default and
-// only kicks in for genuinely large transforms — small ones are faster
-// single-threaded.
+// Threading: opt-in only (Options::threads, default 1). Above the larger of
+// Options::parallel_threshold and an empirically chosen 2^18-point floor, the
+// independent row-recursions are fanned out across std::thread. Column passes
+// remain serial and vectorised: parallelising both phases created two fork/join
+// groups per level and increased overhead/cache contention. Small transforms
+// are faster single-threaded.
 //
 // Precision: this is a double-precision floating-point FFT. For exact
 // integer results (e.g. big-integer multiplication via convolution), keep
@@ -60,6 +75,12 @@
 #include <thread>
 #include <type_traits>
 #include <vector>
+#if defined(__linux__)
+#include <unistd.h>
+#endif
+#if defined(__SSE2__)
+#include <xmmintrin.h>
+#endif
 
 #if defined(__AVX512F__) && defined(__AVX512DQ__)
 #define YAFFTL_AVX512 1
@@ -86,12 +107,16 @@ namespace yafftl
     struct Options
     {
         // 1 = single-threaded (default). Set higher to let large transforms
-        // fan work out across std::thread; ignored below parallel_threshold.
+        // fan work out across std::thread; ignored below max(parallel_threshold, 2^18).
         unsigned threads = 1;
-        // Minimum transform length before threading kicks in at all. The
-        // default (2^18 = 262144 points) is the point past which fork/join
-        // overhead is reliably smaller than the work it parallelizes.
+        // Minimum transform length before threading is considered. There is
+        // also an internal 2^18-point floor: the reports show that worker
+        // creation is still a net loss at 2^16 points. Raise this to delay
+        // parallelism further.
         std::size_t parallel_threshold = 1u << 18;
+        // Thread cap once the data (16 bytes per point) no longer fits in L3,
+        // where memory bandwidth is the limit. 0 = no cap.
+        unsigned max_threads_beyond_l3 = 4;
     };
 
     // Smallest power of two >= n (n = 0 or 1 both map to 1: a length-<=1
@@ -216,87 +241,53 @@ namespace yafftl
             double *const wr = ts.wr();
             double *const wi = ts.wi();
 
-            const double base = -kTwoPi / static_cast<double>(n);
+            // Roots of unity for the mirror fill T_k[m-c] = rho_k * conj(T_k[c]).
+            // Keeping these in a small table avoids a branch/switch in the hot loop.
+            std::array<double, 8> rho_r{}, rho_i{};
+            if (r == 8)
+            {
+                constexpr double h = kHalfSqrt2;
+                rho_r = {0.0, h, 0.0, -h, -1.0, -h, 0.0, h};
+                rho_i = {0.0, -h, -1.0, -h, 0.0, h, 1.0, h};
+            }
+            else if (r == 4)
+            {
+                rho_r = {0.0, 0.0, -1.0, 0.0, 0.0, 0.0, 0.0, 0.0};
+                rho_i = {0.0, -1.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0};
+            }
+            else
+            { // r == 2, k == 1
+                rho_r[1] = -1.0;
+            }
 
+            const double base = -kTwoPi / static_cast<double>(n);
             for (std::size_t k = 1; k < r; ++k)
             {
-                double *wr_k = wr + (k - 1) * m;
-                double *wi_k = wi + (k - 1) * m;
+                wr[(k - 1) * m] = 1.0;
+                wi[(k - 1) * m] = 0.0;
+            }
 
-                // rho_k = W_r^k, a hardcoded r-th root of unity used for the
-                // mirror fill T_k[m-c] = rho_k * conj(T_k[c]).
-                double rho_r = 0.0, rho_i = 0.0;
-                if (r == 8)
+            // One sin/cos pair per column, then form the at-most-seven powers by
+            // complex multiplication. The previous k-outer loop evaluated sin and
+            // cos independently for every (k,c), despite all T_k being powers of T_1.
+            for (std::size_t c = 1; c <= m / 2; ++c)
+            {
+                const double angle = base * static_cast<double>(c);
+                const double cr = std::cos(angle);
+                const double ci = std::sin(angle);
+                double pr = cr, pi = ci;
+                const std::size_t mc = m - c;
+                for (std::size_t k = 1; k < r; ++k)
                 {
-                    switch (k)
-                    {
-                    case 1:
-                        rho_r = kHalfSqrt2;
-                        rho_i = -kHalfSqrt2;
-                        break;
-                    case 2:
-                        rho_r = 0.0;
-                        rho_i = -1.0;
-                        break;
-                    case 3:
-                        rho_r = -kHalfSqrt2;
-                        rho_i = -kHalfSqrt2;
-                        break;
-                    case 4:
-                        rho_r = -1.0;
-                        rho_i = 0.0;
-                        break;
-                    case 5:
-                        rho_r = -kHalfSqrt2;
-                        rho_i = kHalfSqrt2;
-                        break;
-                    case 6:
-                        rho_r = 0.0;
-                        rho_i = 1.0;
-                        break;
-                    case 7:
-                        rho_r = kHalfSqrt2;
-                        rho_i = kHalfSqrt2;
-                        break;
-                    }
-                }
-                else if (r == 4)
-                {
-                    switch (k)
-                    {
-                    case 1:
-                        rho_r = 0.0;
-                        rho_i = -1.0;
-                        break;
-                    case 2:
-                        rho_r = -1.0;
-                        rho_i = 0.0;
-                        break;
-                    case 3:
-                        rho_r = 0.0;
-                        rho_i = 1.0;
-                        break;
-                    }
-                }
-                else
-                { // r == 2, k == 1
-                    rho_r = -1.0;
-                    rho_i = 0.0;
-                }
+                    const std::size_t offset = (k - 1) * m;
+                    wr[offset + c] = pr;
+                    wi[offset + c] = pi;
+                    wr[offset + mc] = rho_r[k] * pr + rho_i[k] * pi;
+                    wi[offset + mc] = rho_i[k] * pr - rho_r[k] * pi;
 
-                wr_k[0] = 1.0;
-                wi_k[0] = 0.0;
-
-                for (std::size_t c = 1; c <= m / 2; ++c)
-                {
-                    const double angle = base * static_cast<double>(k * c);
-                    const double cr = std::cos(angle);
-                    const double ci = std::sin(angle);
-                    wr_k[c] = cr;
-                    wi_k[c] = ci;
-                    const std::size_t mc = m - c;
-                    wr_k[mc] = rho_r * cr + rho_i * ci;
-                    wi_k[mc] = rho_i * cr - rho_r * ci;
+                    const double next_r = pr * cr - pi * ci;
+                    pi = pr * ci + pi * cr;
+                    pr = next_r;
                 }
             }
         }
@@ -398,10 +389,11 @@ namespace yafftl
 #endif // YAFFTL_SIMD
 
         inline void radix4_butterfly_fwd(double *xr, double *xi, std::size_t m,
-                                         const double *twr, const double *twi)
+                                         const double *twr, const double *twi,
+                                         std::size_t c0, std::size_t c1)
         {
 #if YAFFTL_SIMD
-            for (std::size_t c = 0; c < m; c += kLanes)
+            for (std::size_t c = c0; c < c1; c += kLanes)
             {
                 Cx A[4];
                 for (int j = 0; j < 4; ++j)
@@ -424,7 +416,7 @@ namespace yafftl
                 }
             }
 #else
-            for (std::size_t c = 0; c < m; ++c)
+            for (std::size_t c = c0; c < c1; ++c)
             {
                 double a0r = xr[0 * m + c], a0i = xi[0 * m + c];
                 double a1r = xr[1 * m + c], a1i = xi[1 * m + c];
@@ -452,11 +444,12 @@ namespace yafftl
         }
 
         inline void radix4_butterfly_inv(double *xr, double *xi, std::size_t m,
-                                         const double *twr, const double *twi)
+                                         const double *twr, const double *twi,
+                                         std::size_t c0, std::size_t c1)
         {
 #if YAFFTL_SIMD
             const vd neg = YAFFTL_V(set1_pd)(-0.0);
-            for (std::size_t c = 0; c < m; c += kLanes)
+            for (std::size_t c = c0; c < c1; c += kLanes)
             {
                 Cx A[4];
                 for (int j = 0; j < 4; ++j)
@@ -479,7 +472,7 @@ namespace yafftl
                 }
             }
 #else
-            for (std::size_t c = 0; c < m; ++c)
+            for (std::size_t c = c0; c < c1; ++c)
             {
                 double a0r = xr[0 * m + c], a0i = xi[0 * m + c];
                 double a1r = xr[1 * m + c], a1i = xi[1 * m + c];
@@ -520,10 +513,11 @@ namespace yafftl
         }
 
         inline void radix8_butterfly_fwd(double *xr, double *xi, std::size_t m,
-                                         const double *twr, const double *twi)
+                                         const double *twr, const double *twi,
+                                         std::size_t c0, std::size_t c1)
         {
 #if YAFFTL_SIMD
-            for (std::size_t c = 0; c < m; c += kLanes)
+            for (std::size_t c = c0; c < c1; c += kLanes)
             {
                 Cx A[8];
                 for (int j = 0; j < 8; ++j)
@@ -560,7 +554,7 @@ namespace yafftl
             }
 #else
             constexpr double kc = kHalfSqrt2;
-            for (std::size_t c = 0; c < m; ++c)
+            for (std::size_t c = c0; c < c1; ++c)
             {
                 double ar[8], ai[8];
                 for (int j = 0; j < 8; ++j)
@@ -637,11 +631,12 @@ namespace yafftl
         }
 
         inline void radix8_butterfly_inv(double *xr, double *xi, std::size_t m,
-                                         const double *twr, const double *twi)
+                                         const double *twr, const double *twi,
+                                         std::size_t c0, std::size_t c1)
         {
 #if YAFFTL_SIMD
             const vd neg = YAFFTL_V(set1_pd)(-0.0);
-            for (std::size_t c = 0; c < m; c += kLanes)
+            for (std::size_t c = c0; c < c1; c += kLanes)
             {
                 Cx A[8];
                 for (int j = 0; j < 8; ++j)
@@ -682,7 +677,7 @@ namespace yafftl
             }
 #else
             constexpr double kc = kHalfSqrt2;
-            for (std::size_t c = 0; c < m; ++c)
+            for (std::size_t c = c0; c < c1; ++c)
             {
                 double ar[8], ai[8];
                 for (int j = 0; j < 8; ++j)
@@ -1024,7 +1019,8 @@ namespace yafftl
             }
         }
 
-        inline void base_transform(double *xr, double *xi, std::size_t n, int sign, const TwiddleSet *tw)
+        template <int SIGN>
+        inline void base_transform(double *xr, double *xi, std::size_t n, const TwiddleSet *tw)
         {
             switch (n)
             {
@@ -1034,39 +1030,39 @@ namespace yafftl
                 dft2_scalar(xr, xi);
                 return;
             case 4:
-                sign < 0 ? dft4_scalar<-1>(xr, xi) : dft4_scalar<+1>(xr, xi);
+                dft4_scalar<SIGN>(xr, xi);
                 return;
             case 8:
-                sign < 0 ? dft8<-1>(xr, xi) : dft8<+1>(xr, xi);
+                dft8<SIGN>(xr, xi);
                 return;
             case 16:
                 assert(tw && tw->n == 16);
-                if (sign < 0)
+                if constexpr (SIGN < 0)
                 {
-                    radix4_column_scalar(xr, xi, 4, tw->wr(), tw->wi(), sign);
+                    radix4_column_scalar(xr, xi, 4, tw->wr(), tw->wi(), SIGN);
                     for (int k = 0; k < 4; ++k)
-                        dft4_scalar<-1>(xr + 4 * k, xi + 4 * k);
+                        dft4_scalar<SIGN>(xr + 4 * k, xi + 4 * k);
                 }
                 else
                 {
                     for (int k = 0; k < 4; ++k)
-                        dft4_scalar<+1>(xr + 4 * k, xi + 4 * k);
-                    radix4_column_scalar(xr, xi, 4, tw->wr(), tw->wi(), sign);
+                        dft4_scalar<SIGN>(xr + 4 * k, xi + 4 * k);
+                    radix4_column_scalar(xr, xi, 4, tw->wr(), tw->wi(), SIGN);
                 }
                 return;
             case 32:
                 assert(tw && tw->n == 32);
-                if (sign < 0)
+                if constexpr (SIGN < 0)
                 {
-                    radix4_butterfly_fwd(xr, xi, 8, tw->wr(), tw->wi());
+                    radix4_butterfly_fwd(xr, xi, 8, tw->wr(), tw->wi(), 0, 8);
                     for (int k = 0; k < 4; ++k)
-                        dft8<-1>(xr + 8 * k, xi + 8 * k);
+                        dft8<SIGN>(xr + 8 * k, xi + 8 * k);
                 }
                 else
                 {
                     for (int k = 0; k < 4; ++k)
-                        dft8<+1>(xr + 8 * k, xi + 8 * k);
-                    radix4_butterfly_inv(xr, xi, 8, tw->wr(), tw->wi());
+                        dft8<SIGN>(xr + 8 * k, xi + 8 * k);
+                    radix4_butterfly_inv(xr, xi, 8, tw->wr(), tw->wi(), 0, 8);
                 }
                 return;
             default:
@@ -1078,12 +1074,15 @@ namespace yafftl
 
         constexpr std::size_t kMaxLevels = 64; // generous bound on recursion depth
 
-        inline void fft_recursive(double *xr, double *xi, std::size_t L, int sign,
+        constexpr std::size_t kMinParallelLength = 1u << 18;
+
+        template <int SIGN>
+        inline void fft_recursive(double *xr, double *xi, std::size_t L,
                                   const TwiddleSet **tabs, const Options &opts, unsigned threads)
         {
             if (L <= 32)
             {
-                base_transform(xr, xi, L, sign, tabs[0]);
+                base_transform<SIGN>(xr, xi, L, tabs[0]);
                 return;
             }
 
@@ -1091,31 +1090,35 @@ namespace yafftl
             const std::size_t m = L / r;
             const TwiddleSet &tw = *tabs[0];
 
+
+            // The column pass is bandwidth-sensitive and already vectorised. Keep
+            // it single-threaded: splitting both it and the row recursion used two
+            // separate fork/join groups per level and increased cache contention.
             auto column_pass = [&]
             {
                 if (r == 4)
                 {
-                    if (sign < 0)
-                        radix4_butterfly_fwd(xr, xi, m, tw.wr(), tw.wi());
+                    if constexpr (SIGN < 0)
+                        radix4_butterfly_fwd(xr, xi, m, tw.wr(), tw.wi(), 0, m);
                     else
-                        radix4_butterfly_inv(xr, xi, m, tw.wr(), tw.wi());
+                        radix4_butterfly_inv(xr, xi, m, tw.wr(), tw.wi(), 0, m);
                 }
                 else
                 {
-                    if (sign < 0)
-                        radix8_butterfly_fwd(xr, xi, m, tw.wr(), tw.wi());
+                    if constexpr (SIGN < 0)
+                        radix8_butterfly_fwd(xr, xi, m, tw.wr(), tw.wi(), 0, m);
                     else
-                        radix8_butterfly_inv(xr, xi, m, tw.wr(), tw.wi());
+                        radix8_butterfly_inv(xr, xi, m, tw.wr(), tw.wi(), 0, m);
                 }
             };
 
             auto recurse_rows = [&]
             {
-                if (threads > 1 && L >= opts.parallel_threshold)
+                const std::size_t threshold = std::max(opts.parallel_threshold, kMinParallelLength);
+                if (threads > 1 && L >= threshold)
                 {
-                    // Treat threads as a hard worker budget. The previous fan-out
-                    // spawned r-1 threads even when only two workers were requested.
-                    // A fixed stack array also removes the per-node vector allocation.
+                    // Treat threads as a hard worker budget. A fixed stack array
+                    // avoids per-node vector allocation.
                     const unsigned workers = std::min<unsigned>(threads, static_cast<unsigned>(r));
                     const unsigned base_budget = threads / workers;
                     const unsigned extra_budget = threads % workers;
@@ -1126,8 +1129,8 @@ namespace yafftl
                         const unsigned child_budget = base_budget + (worker < extra_budget ? 1u : 0u);
                         for (std::size_t k = worker; k < r; k += workers)
                         {
-                            fft_recursive(xr + k * m, xi + k * m, m, sign, tabs + 1,
-                                          opts, child_budget);
+                            fft_recursive<SIGN>(xr + k * m, xi + k * m, m, tabs + 1,
+                                                opts, child_budget);
                         }
                     };
 
@@ -1140,11 +1143,11 @@ namespace yafftl
                 else
                 {
                     for (std::size_t k = 0; k < r; ++k)
-                        fft_recursive(xr + k * m, xi + k * m, m, sign, tabs + 1, opts, 1);
+                        fft_recursive<SIGN>(xr + k * m, xi + k * m, m, tabs + 1, opts, 1);
                 }
             };
 
-            if (sign < 0)
+            if constexpr (SIGN < 0)
             {
                 column_pass();
                 recurse_rows();
@@ -1156,7 +1159,83 @@ namespace yafftl
             }
         }
 
+        // Flush subnormals to zero (FTZ/DAZ) for one transform, then restore.
+        // Threads spawned meanwhile inherit the mode.
+        struct FlushDenormals
+        {
+#if defined(__SSE2__)
+            const bool on;
+            const unsigned saved = _mm_getcsr();
+            explicit FlushDenormals(bool enable) noexcept : on(enable) { if (on) _mm_setcsr(saved | 0x8040u); }
+            ~FlushDenormals() { if (on) _mm_setcsr(saved); }
+#else
+            explicit FlushDenormals(bool) noexcept {}
+#endif
+        };
+
+        // L3 size in bytes; assumes 32 MiB if the OS won't say.
+        inline std::size_t l3_bytes() noexcept
+        {
+#if defined(__linux__) && defined(_SC_LEVEL3_CACHE_SIZE)
+            static const long v = ::sysconf(_SC_LEVEL3_CACHE_SIZE);
+            if (v > 0)
+                return static_cast<std::size_t>(v);
+#endif
+            return std::size_t(32) << 20;
+        }
+
         inline bool is_pow2(std::size_t n) noexcept { return n != 0 && (n & (n - 1)) == 0; }
+
+        // Direct SIMD convolution is much cheaper than two full FFTs when one
+        // operand is a short FIR kernel. The interior is processed output-wise:
+        // each SIMD accumulator stays in registers across all taps, so the output
+        // is written once rather than read-modify-written once per tap.
+        inline void convolve_short(const double *long_signal, std::size_t long_len,
+                                   const double *short_kernel, std::size_t short_len,
+                                   double *out)
+        {
+            const std::size_t first = short_len - 1;
+            const std::size_t last = long_len;
+            const std::size_t out_len = long_len + short_len - 1;
+            std::size_t k = first;
+#if YAFFTL_SIMD
+            for (; k + kLanes <= last; k += kLanes)
+            {
+                vd acc = YAFFTL_V(setzero_pd)();
+                for (std::size_t j = 0; j < short_len; ++j)
+                {
+                    const vd x = YAFFTL_V(loadu_pd)(long_signal + k - j);
+                    const vd h = YAFFTL_V(set1_pd)(short_kernel[j]);
+                    acc = YAFFTL_V(fmadd_pd)(x, h, acc);
+                }
+                YAFFTL_V(storeu_pd)(out + k, acc);
+            }
+#endif
+            // Interior remainder (also the complete interior in scalar builds).
+            for (; k < last; ++k)
+            {
+                double sum = 0.0;
+                for (std::size_t j = 0; j < short_len; ++j)
+                    sum += long_signal[k - j] * short_kernel[j];
+                out[k] = sum;
+            }
+            // Leading edge: only the first k taps overlap the long signal.
+            for (k = 0; k < first; ++k)
+            {
+                double sum = 0.0;
+                for (std::size_t j = 0; j <= k; ++j)
+                    sum += long_signal[k - j] * short_kernel[j];
+                out[k] = sum;
+            }
+            // Trailing edge: progressively fewer taps overlap the signal.
+            for (k = last; k < out_len; ++k)
+            {
+                double sum = 0.0;
+                for (std::size_t j = k - long_len + 1; j < short_len; ++j)
+                    sum += long_signal[k - j] * short_kernel[j];
+                out[k] = sum;
+            }
+        }
 
     } // namespace detail
 
@@ -1190,7 +1269,15 @@ namespace yafftl
         }
         assert(cnt <= detail::kMaxLevels);
 
-        detail::fft_recursive(re, im, n, inverse ? +1 : -1, tabs, opts, opts.threads);
+        unsigned threads = opts.threads;
+        if (opts.max_threads_beyond_l3 && n > detail::l3_bytes() / 16)
+            threads = std::min(threads, opts.max_threads_beyond_l3);
+
+        const detail::FlushDenormals ftz(n >= 256); // costs more than it saves when tiny
+        if (inverse)
+            detail::fft_recursive<+1>(re, im, n, tabs, opts, threads);
+        else
+            detail::fft_recursive<-1>(re, im, n, tabs, opts, threads);
 
         if (inverse)
         {
@@ -1216,8 +1303,9 @@ namespace yafftl
 
     // Zero-pads to the next power of two and returns the padded-length spectrum
     // in the transform's mixed-radix digit-reversed bin order. Padded length is
-    // next_pow2(data.size()).
-    inline std::vector<std::complex<double>> fft(std::vector<std::complex<double>> data, Options opts = {})
+    // next_pow2(data.size()). A const reference avoids copying an lvalue before
+    // the input is copied into the split-plane workspace below.
+    inline std::vector<std::complex<double>> fft(const std::vector<std::complex<double>> &data, Options opts = {})
     {
         const std::size_t n = next_pow2(data.size());
         if (n == 0)
@@ -1234,9 +1322,10 @@ namespace yafftl
         }
         transform(re, im, n, false, opts);
 
-        std::vector<std::complex<double>> out(n);
+        std::vector<std::complex<double>> out;
+        out.reserve(n);
         for (std::size_t i = 0; i < n; ++i)
-            out[i] = {re[i], im[i]};
+            out.emplace_back(re[i], im[i]);
         return out;
     }
 
@@ -1251,15 +1340,16 @@ namespace yafftl
         std::copy(data.begin(), data.end(), re);
         transform(re, im, n, false, opts);
 
-        std::vector<std::complex<double>> out(n);
+        std::vector<std::complex<double>> out;
+        out.reserve(n);
         for (std::size_t i = 0; i < n; ++i)
-            out[i] = {re[i], im[i]};
+            out.emplace_back(re[i], im[i]);
         return out;
     }
 
     // Inverse of fft(): input length is zero-padded to a power of two too, so
     // ifft(fft(x)) round-trips for any x (up to the padded length).
-    inline std::vector<std::complex<double>> ifft(std::vector<std::complex<double>> data, Options opts = {})
+    inline std::vector<std::complex<double>> ifft(const std::vector<std::complex<double>> &data, Options opts = {})
     {
         const std::size_t n = next_pow2(data.size());
         if (n == 0)
@@ -1274,9 +1364,10 @@ namespace yafftl
         }
         transform(re, im, n, true, opts);
 
-        std::vector<std::complex<double>> out(n);
+        std::vector<std::complex<double>> out;
+        out.reserve(n);
         for (std::size_t i = 0; i < n; ++i)
-            out[i] = {re[i], im[i]};
+            out.emplace_back(re[i], im[i]);
         return out;
     }
 
@@ -1291,54 +1382,69 @@ namespace yafftl
         if (a.size() > std::numeric_limits<std::size_t>::max() - (b.size() - 1))
             throw std::length_error("yafftl::convolve: output is too large");
         const std::size_t out_len = a.size() + b.size() - 1;
+        // Both inputs are real, so pack z = a + i*b: Im(z (*) z) = 2 * (a (*) b).
+        // Two transforms instead of three, and no bin reordering needed.
+        // Each input is first scaled by a power of two (exact) to a peak near 1, so
+        // neither drowns in the other's round-off and squaring cannot overflow.
+        auto exponent = [](const std::vector<double> &v)
+        { double p = 0; for (double x : v) p = std::max(p, std::abs(x)); return std::isnormal(p) ? std::clamp(std::ilogb(p), -1000, 1000) : 0; };
+
+        // For a short filter, a direct SIMD FIR is substantially cheaper than
+        // transforming millions of mostly unnecessary zero-padded samples.
+        // The crossover was measured on the supplied skewed-convolution case.
+        constexpr std::size_t kMaxDirectKernel = YAFFTL_SIMD ? 128 : 8;
+        const std::vector<double> *long_input = &a, *short_input = &b;
+        if (short_input->size() > long_input->size())
+            std::swap(long_input, short_input);
+        if (short_input->size() <= kMaxDirectKernel && long_input->size() >= 1024)
+        {
+            const int ea = exponent(*long_input), eb = exponent(*short_input);
+            const double in_scale_a = std::ldexp(1.0, -ea);
+            const double in_scale_b = std::ldexp(1.0, -eb);
+            std::vector<double> scaled_long(long_input->size());
+            std::transform(long_input->begin(), long_input->end(), scaled_long.begin(),
+                           [in_scale_a](double x) { return x * in_scale_a; });
+            std::array<double, 128> scaled_kernel{};
+            for (std::size_t i = 0; i < short_input->size(); ++i)
+                scaled_kernel[i] = (*short_input)[i] * in_scale_b;
+
+            std::vector<double> out(out_len);
+            {
+                const detail::FlushDenormals ftz(out_len >= 256);
+                detail::convolve_short(scaled_long.data(), scaled_long.size(),
+                                       scaled_kernel.data(), short_input->size(), out.data());
+            }
+            const double out_scale_a = std::ldexp(1.0, ea);
+            const double out_scale_b = std::ldexp(1.0, eb);
+            for (double &x : out)
+                x = x * out_scale_a * out_scale_b;
+            return out;
+        }
+
         const std::size_t n = next_pow2(out_len);
         if (n == 0 || n > std::numeric_limits<std::size_t>::max() / 4)
             throw std::length_error("yafftl::convolve: output is too large");
+        const int ea = exponent(a), eb = exponent(b);
+        std::vector<double> work(2 * n, 0.0);
+        double *const re = work.data();
+        double *const im = re + n;
+        std::transform(a.begin(), a.end(), re, [f = std::ldexp(1.0, -ea)](double x) { return x * f; });
+        std::transform(b.begin(), b.end(), im, [f = std::ldexp(1.0, -eb)](double x) { return x * f; });
 
-        // One contiguous workspace replaces four separately allocated arrays.
-        std::vector<double> work(4 * n, 0.0);
-        double *const ar = work.data();
-        double *const ai = ar + n;
-        double *const br = ai + n;
-        double *const bi = br + n;
-        std::copy(a.begin(), a.end(), ar);
-        std::copy(b.begin(), b.end(), br);
-
-        transform(ar, ai, n, false, opts);
-        transform(br, bi, n, false, opts);
-
-#if YAFFTL_SIMD
-        std::size_t i = 0;
-        for (; i + detail::kLanes <= n; i += detail::kLanes)
+        transform(re, im, n, false, opts);
+        for (std::size_t i = 0; i < n; ++i) // auto-vectorises
         {
-            const detail::vd avr = YAFFTL_V(loadu_pd)(ar + i);
-            const detail::vd avi = YAFFTL_V(loadu_pd)(ai + i);
-            const detail::vd bvr = YAFFTL_V(loadu_pd)(br + i);
-            const detail::vd bvi = YAFFTL_V(loadu_pd)(bi + i);
-            const detail::vd rr = YAFFTL_V(fmsub_pd)(avr, bvr, YAFFTL_V(mul_pd)(avi, bvi));
-            const detail::vd ri = YAFFTL_V(fmadd_pd)(avr, bvi, YAFFTL_V(mul_pd)(avi, bvr));
-            YAFFTL_V(storeu_pd)(ar + i, rr);
-            YAFFTL_V(storeu_pd)(ai + i, ri);
+            const double r = re[i], j = im[i];
+            re[i] = (r - j) * (r + j);
+            im[i] = 2.0 * r * j;
         }
-        for (; i < n; ++i)
-        {
-            const double rr = ar[i] * br[i] - ai[i] * bi[i];
-            const double ri = ar[i] * bi[i] + ai[i] * br[i];
-            ar[i] = rr;
-            ai[i] = ri;
-        }
-#else
-        for (std::size_t i = 0; i < n; ++i)
-        {
-            const double rr = ar[i] * br[i] - ai[i] * bi[i];
-            const double ri = ar[i] * bi[i] + ai[i] * br[i];
-            ar[i] = rr;
-            ai[i] = ri;
-        }
-#endif
+        transform(re, im, n, true, opts);
 
-        transform(ar, ai, n, true, opts);
-        return std::vector<double>(ar, ar + out_len);
+        std::vector<double> out(im, im + out_len);
+        const double fa = std::ldexp(1.0, ea), fb = std::ldexp(1.0, eb - 1);
+        for (double &x : out)
+            x = x * fa * fb;
+        return out;
     }
 
 } // namespace yafftl
