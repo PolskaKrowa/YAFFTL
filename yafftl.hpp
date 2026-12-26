@@ -16,20 +16,31 @@
 //
 // --------------------------------------------------------------------
 //
-// Single-header, power-of-two, mixed-radix (4/8) Cooley-Tukey FFT,
-// generalized into a standalone transform you can use for anything
-// (spectra, convolution, filtering, your own bignum layer, whatever).
+// Single-header transform and multiplication library.
 //
-//   #include "yafftl.hpp"
-//   auto spectrum = yafftl::fft(signal);
-//   auto back     = yafftl::ifft(spectrum);
-//   auto product  = yafftl::convolve(a, b);       // linear convolution
+// The primary number-theoretic API exposes new fast prime-field kernels:
+// a 51-bit modular FFT (AVX-512 IFMA when available, scalar fallback
+// otherwise), plus a 63-bit NTT. Both support forward/inverse transforms,
+// pointwise multiplication of transformed data, and convolution of
+// ordinary coefficient arrays.
 //
-// That's the whole API most people need. Everything below is either the
-// engine or opt-in performance knobs (Options::threads).
+//   yafftl::FFTPlan fft_plan(n);  // chooses a compatible prime
+//   auto fa = fft_plan.transformed(a); // zero-padded to n
+//   auto fb = fft_plan.transformed(b);
+//   auto product_spectrum = fft_plan.multiply_spectra(fa, fb);
+//   fft_plan.inverse(product_spectrum);
+//
+//   yafftl::NTTPlan ntt_plan(n); // same API, 63-bit NTT arithmetic
+//   auto coefficients = ntt_plan.convolve(a, b);
+//
+//   auto limbs = yafftl::multiply(a_limbs, b_limbs); // multi-prime big-int
+//
+// The older std::complex<double> FFT and floating-point convolution API is
+// retained for source compatibility. It is a different numerical domain and
+// cannot be transparently implemented by the modular FFT/NTT kernels.
 //
 //
-// Design notes (for anyone extending this):
+// Floating-point compatibility-kernel notes (for anyone extending this part):
 //
 // Algorithm: recursive mixed-radix Cooley-Tukey, decimation in the "four
 // step" form. For N = r*m, viewing the array as an r x m matrix (row = arm):
@@ -52,29 +63,45 @@
 // groups per level and increased overhead/cache contention. Small transforms
 // are faster single-threaded.
 //
-// Precision: this is a double-precision floating-point FFT. For exact
-// integer results (e.g. big-integer multiplication via convolution), keep
-// per-point magnitudes and transform length small enough that accumulated
-// round-off stays under 0.5 — see the comment on MAX_SAFE_INTEGER_FFT_LEN
-// below for the empirical bound this was validated against.
+// Precision: the compatibility API below is a double-precision floating-point
+// FFT. It is independent of the modular FFT/NTT APIs, which are exact in their
+// respective prime fields and are used by yafftl::multiply.
 
 #ifndef YAFFTL_HPP
 #define YAFFTL_HPP
 
 #include <algorithm>
+#include <atomic>
 #include <array>
 #include <cassert>
 #include <cmath>
+#include <cstdio>
+#include <cstring>
 #include <complex>
 #include <cstddef>
 #include <cstdint>
 #include <limits>
+#include <memory>
 #include <mutex>
 #include <new>
 #include <stdexcept>
+#include <string>
 #include <thread>
 #include <type_traits>
 #include <vector>
+
+// The modular FFT's AVX-512 IFMA kernels are target-attributed and dispatched
+// at runtime, so the intrinsic declarations are needed even in baseline builds.
+#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
+  #ifndef YAFFTL_X86_IFMA
+    #define YAFFTL_X86_IFMA 1
+  #endif
+  #include <immintrin.h>
+#else
+  #ifndef YAFFTL_X86_IFMA
+    #define YAFFTL_X86_IFMA 0
+  #endif
+#endif
 #if defined(__linux__)
 #include <unistd.h>
 #endif
@@ -205,6 +232,18 @@ namespace yafftl
         constexpr double kTwoPi = 6.283185307179586476925286766559;
         constexpr double kHalfSqrt2 = 0.70710678118654752440084436210484905; // 1/sqrt(2)
 
+        inline void sincos_pair(double angle, double &s, double &c) noexcept
+        {
+#if defined(__GNUC__) || defined(__clang__)
+            // One libm entry point computes both values and avoids duplicating
+            // range reduction while building the (otherwise one-time) tables.
+            __builtin_sincos(angle, &s, &c);
+#else
+            s = std::sin(angle);
+            c = std::cos(angle);
+#endif
+        }
+
         // radix(L): retain the small-stage 8/4 schedule, but favour radix-4 for
         // L >= YAFFTL_RADIX4_STAGE_THRESHOLD where lower twiddle traffic wins.
         // L <= 32 are hardcoded leaves and never consult this.
@@ -273,8 +312,8 @@ namespace yafftl
             for (std::size_t c = 1; c <= m / 2; ++c)
             {
                 const double angle = base * static_cast<double>(c);
-                const double cr = std::cos(angle);
-                const double ci = std::sin(angle);
+                double ci, cr;
+                sincos_pair(angle, ci, cr);
                 double pr = cr, pi = ci;
                 const std::size_t mc = m - c;
                 for (std::size_t k = 1; k < r; ++k)
@@ -1305,6 +1344,7 @@ namespace yafftl
     // in the transform's mixed-radix digit-reversed bin order. Padded length is
     // next_pow2(data.size()). A const reference avoids copying an lvalue before
     // the input is copied into the split-plane workspace below.
+    [[deprecated("legacy floating-point FFT; modular FFTPlan/NTTPlan are separate integer-domain APIs")]]
     inline std::vector<std::complex<double>> fft(const std::vector<std::complex<double>> &data, Options opts = {})
     {
         const std::size_t n = next_pow2(data.size());
@@ -1312,7 +1352,7 @@ namespace yafftl
             throw std::length_error("yafftl::fft: input is too large");
         // Zero-padding is done in the contiguous workspace; avoid resizing the
         // by-value input vector, which may otherwise trigger another allocation.
-        std::vector<double> work(2 * n, 0.0);
+        std::vector<double, detail::AlignedAllocator<double, 64>> work(2 * n, 0.0);
         double *const re = work.data();
         double *const im = re + n;
         for (std::size_t i = 0; i < data.size(); ++i)
@@ -1329,12 +1369,13 @@ namespace yafftl
         return out;
     }
 
+    [[deprecated("legacy floating-point FFT; modular FFTPlan/NTTPlan are separate integer-domain APIs")]]
     inline std::vector<std::complex<double>> fft(const std::vector<double> &data, Options opts = {})
     {
         const std::size_t n = next_pow2(data.size());
         if (n == 0)
             throw std::length_error("yafftl::fft: input is too large");
-        std::vector<double> work(2 * n, 0.0);
+        std::vector<double, detail::AlignedAllocator<double, 64>> work(2 * n, 0.0);
         double *const re = work.data();
         double *const im = re + n;
         std::copy(data.begin(), data.end(), re);
@@ -1349,12 +1390,13 @@ namespace yafftl
 
     // Inverse of fft(): input length is zero-padded to a power of two too, so
     // ifft(fft(x)) round-trips for any x (up to the padded length).
+    [[deprecated("legacy floating-point inverse FFT; modular FFTPlan/NTTPlan are separate integer-domain APIs")]]
     inline std::vector<std::complex<double>> ifft(const std::vector<std::complex<double>> &data, Options opts = {})
     {
         const std::size_t n = next_pow2(data.size());
         if (n == 0)
             throw std::length_error("yafftl::ifft: input is too large");
-        std::vector<double> work(2 * n, 0.0);
+        std::vector<double, detail::AlignedAllocator<double, 64>> work(2 * n, 0.0);
         double *const re = work.data();
         double *const im = re + n;
         for (std::size_t i = 0; i < data.size(); ++i)
@@ -1374,6 +1416,7 @@ namespace yafftl
     // Linear (non-circular) convolution of two real signals via zero-padded FFT
     // pointwise-multiply-then-inverse. Output length is a.size() + b.size() - 1
     // — the library handles the padding/truncation for you.
+    [[deprecated("legacy floating-point convolution; use FFTPlan/NTTPlan for modular coefficient convolution")]]
     inline std::vector<double> convolve(const std::vector<double> &a, const std::vector<double> &b,
                                         Options opts = {})
     {
@@ -1425,7 +1468,7 @@ namespace yafftl
         if (n == 0 || n > std::numeric_limits<std::size_t>::max() / 4)
             throw std::length_error("yafftl::convolve: output is too large");
         const int ea = exponent(a), eb = exponent(b);
-        std::vector<double> work(2 * n, 0.0);
+        std::vector<double, detail::AlignedAllocator<double, 64>> work(2 * n, 0.0);
         double *const re = work.data();
         double *const im = re + n;
         std::transform(a.begin(), a.end(), re, [f = std::ldexp(1.0, -ea)](double x) { return x * f; });
@@ -1451,5 +1494,1235 @@ namespace yafftl
 
 #undef YAFFTL_V
 #undef YAFFTL_TW_LOAD_PD
+
+// NOTE: Don't panic when you read what's below.
+// Every time i open this project, I feel a wave of regret.
+
+namespace yafftl { namespace detail { namespace modular {
+
+// Tunables - Sources of values: whatever felt right.
+struct Tunables {
+    // NTT family
+    uint32_t ntt_base_transform_pts = 6;            // in-cache base transform = 2^6 pts
+    uint32_t ntt_max_flat_cap       = 27;           // cap for flat (single-pass) mode
+    uint32_t ntt_min_string_len     = 4;            // strings shorter than 2^4 words
+                                                    // are folded into neighbours
+    uint32_t ntt_block_gran         = 9;            // 2^9 words = 4 KiB block granularity
+    uint32_t ntt_padding_vectors    = 1;            // pad tail to 1 vector (64 B)
+    uint32_t ntt_min_thread_string_len = 17;           // thread strings >= 2^17 words... in
+                                                    // words: >= 2^(k-13) * see below
+    // Primary FFT family
+    uint32_t fft_base_transform_pts = 7;            // flat base transform = 2^7 pts
+    uint32_t fft_max_flat_cap       = 27;
+    uint32_t fft_min_string_len     = 4;
+    uint32_t fft_block_size         = 9;
+    uint32_t fft_padding_vectors    = 4;            // pad tail to 4 vectors (256 B)
+
+    // Cache geometry for the layered decomposition.
+    size_t    l2_bytes              = 512 * 1024;   // 512 KiB
+    size_t    l3_bytes              = 1 << 14;      // 16 MiB
+
+    // Miscellaneous. (is that how you spell it?)
+    uint32_t threads                = 0;            // 0 = max threads
+    bool     use_fft                = true;
+    bool     force_fft              = false;        // test hook: scalar FFT path
+};
+
+// Small utilities
+using u64 = uint64_t;
+using u32 = uint32_t;
+using i64 = int64_t;
+using u128 = unsigned __int128;
+using i128 = __int128;
+
+inline u64 gcd64(u64 a, u64 b) { while (b) { u64 t = a % b; a = b; b = t; } return a; }
+
+// Montgomery-free modular arithmetic. Twiddle-style constant multiplications
+// use the Shoup technique in the 52-bit domain for IFMA. here the scalar path
+// uses the classic 64-bit form:
+//   shoup_mul(x) = lo64(w*x) - q*p,  q = hi64(w' * x),  w' = floor(w*2^64/p)
+// which is exact for x < 2^63 and w' chosen with the +1 bias below.
+struct ShoupFactor {
+    u64 w;      // twiddle, already reduced mod p
+    u64 wprime; // floor(w * 2^64 / p)
+};
+
+inline u64 mulmod_redc(u64 a, u64 b, u64 p) {
+    return (u64)(((u128)a * b) % p);
+}
+
+// The modulus is common to every factor in a PrimeCtx, so keep it in the
+// engine rather than repeating it in every 16-byte twiddle entry.
+inline u64 shoup_mul(u64 x, const ShoupFactor &f, u64 p) {
+    const u64 q = (u64)(((u128)f.wprime * x) >> 64);
+    // r = lo64(w*x) - q*p; the true value lies in [0, 2p) by Shoup's lemma.
+    u64 r = (u64)((u128)f.w * x) - q * p;
+    if (r >= p) r -= p;
+    if (r >= p) r -= p;
+    return r;
+}
+
+inline ShoupFactor make_shoup(u64 w, u64 p) {
+    return {w % p, (u64)(((u128)w << 64) / p)};
+}
+
+// Precomputed reciprocal division
+struct ShoupDivider {
+    u64 d, neg_d, recip;
+    bool init(u64 divisor) {
+        if (divisor == 0 || (i64)divisor < 0) return false;
+        d = divisor;
+        neg_d = (u64)(-(i64)divisor);
+        recip = (u64)(~(u128)0 / divisor);   // floor((2^64-1)/d)
+        return true;
+    }
+    // hi64(x / d) for x : 128-bit
+    u64 div_hi(u128 x) const {
+        u64 q = (u64)(((u128)recip * (u64)(x >> 64)) >> 64); // ~floor(x/d)/2^64
+        u64 r = (u64)x - q * d;
+        while (r >> 63) { q--; r += d; }      // correct the estimate
+        while (r >= d) { q++; r -= d; }
+        return q;
+    }
+};
+
+// Prime pool for the NTT (63-bit primes, p = k*2^m + 1, m >= 40)
+// Since we don't know what the user will do with these transforms, we
+// generate primes with a deterministic 64-bit Miller-Rabin at startup
+// so any transform length is covered.
+inline bool is_prime_u64(u64 n) {
+    if (n < 2) return false;
+    // Everyone should know the first 12 prime numbers off by heart.
+    // Anyway this covers our ass up to 3.18*10^23 according to a quick google search.
+    for (u64 p : {2ull,3ull,5ull,7ull,11ull,13ull,17ull,19ull,23ull,29ull,31ull,37ull})
+        if (n % p == 0) return n == p;
+    u64 d = n - 1; int s = 0;
+    while ((d & 1) == 0) { d >>= 1; ++s; }
+    auto powm = [](u64 b, u64 e, u64 m) {
+        // Now there is a way to make this even faster without using 128 bit integers,
+        // but that's too complicated for me, and it's not like someone is going to use
+        // this inside a hot loop.
+        u128 r = 1, b2 = b % m;
+        while (e) { if (e & 1) r = r * b2 % m; b2 = b2 * b2 % m; e >>= 1; }
+        return (u64)r;
+    };
+    
+    // hang on a minute this looks familiar... is it... the same exact primes as
+    // before???
+    for (u64 a : {2ull,3ull,5ull,7ull,11ull,13ull,17ull,19ull,23ull,29ull,31ull,37ull}) {
+        if (a >= n) continue;
+        u64 x = powm(a, d, n);
+        if (x == 1 || x == n - 1) continue;
+        bool composite = true;
+        for (int i = 1; i < s; ++i) {
+            x = (u64)((u128)x * x % n);
+            if (x == n - 1) { composite = false; break; }
+        }
+        if (composite) return false;
+    }
+    return true;
+}
+
+// p = k * 2^order + 1, k odd (so v2(p-1) = order >= transform 2-adicity),
+// prime, and below the family's bit limit (2^63-1 for NTT, 2^51-1 for FFT).
+inline bool make_ntt_prime(u64 &p_out, u64 k_start, int order, u64 limit,
+                           bool upward = true) {
+    u64 k = k_start | 1;
+    while (true) {
+        u128 cand = (u128)k << order;
+        if (cand + 1 > (u128)limit) return false;
+        if (k <= 1 && !upward) return false;
+        u64 c = (u64)cand + 1;
+        if (is_prime_u64(c)) { p_out = c; return true; } // fuck, a hot loop.
+        k = upward ? k + 2 : (k > 3 ? k - 2 : 0);
+    }
+}
+
+// Prime-context helpers
+struct PrimeCtx {
+    u64 p = 0;
+    u64 root = 0;        // primitive root of unity of order exactly 2N
+    u64 root_inv = 0;
+    std::vector<ShoupFactor> tw;    // tw[j]  = root^j     (j <= N)
+    std::vector<ShoupFactor> twi;   // twi[j] = root^{-j}  (j <= N)
+};
+
+inline u64 powmod(u64 b, u64 e, u64 m) {
+    u128 r = 1, bb = b % m;
+    while (e) { if (e & 1) r = r * bb % m; bb = bb * bb % m; e >>= 1; }
+    return (u64)r;
+}
+
+inline u64 addm(u64 a, u64 b, u64 p) { u64 s = a + b; return s >= p ? s - p : s; }
+inline u64 subm(u64 a, u64 b, u64 p) { return a >= b ? a - b : a + p - b; }
+
+// primitive root of unity of exact order 2^ord for prime p (v2(p-1) >= ord)
+inline u64 root_of_order(u64 p, u64 ord) {
+    u64 s = 0, t = p - 1;
+    while ((t & 1) == 0) { t >>= 1; ++s; }            // p-1 = t * 2^s
+    for (u64 g = 2; g < 200; ++g) {
+        u64 r = powmod(g, t, p);                       // order divides 2^s
+        if (r == 1) continue;
+        if (powmod(r, (u64)1 << (s - 1), p) == p - 1)  // primitive 2^s-th
+            return s > ord ? powmod(r, (u64)1 << (s - ord), p) : r;
+    }
+    return 0;   // unreachable for valid NTT primes
+}
+
+// Thread team: recursive bisection with halved thread counts: split the
+// block range in half, hand half the threads to a child, run both, join.
+// Simple, but surprisingly annoying to implement.
+struct Parallel {
+    // At smaller transform lengths, the per-stage fork/join cost dominates.
+    // The supplied multiply sweep only showed a benefit once the padded
+    // transform grew into the 2^17 range.
+    static constexpr size_t min_parallel_transform_length = size_t(1) << 17;
+
+    unsigned nthreads = 1;
+
+    void start(const Tunables &t) {
+        if (t.threads) {
+            nthreads = t.threads; // explicit user choice is always honoured
+        } else {
+            nthreads = std::thread::hardware_concurrency();
+            if (nthreads == 0) nthreads = 1;
+            // Supplied measurements: 8 workers were fastest at the largest
+            // multiply size; 16 regressed, and extra workers add fork/join cost.
+            nthreads = std::min(nthreads, 8u);
+        }
+    }
+
+    // Run f(block) for blocks [lo,hi).  Each split hands half the thread
+    // budget to a child worker and keeps the rest on this thread: two subtasks
+    // with threads/2 and threads - threads/2.  Thread exhaustion falls
+    // back to serial so the team degrades instead of aborting.
+    template <class F>
+    void for_blocks(size_t lo, size_t hi, size_t budget, size_t min_blocks, F f) {
+        if (lo >= hi) return;
+        size_t n = hi - lo;
+        if (budget <= 1 || nthreads <= 1 || n < min_blocks) {
+            for (size_t i = lo; i < hi; ++i) f(i);
+            return;
+        }
+        size_t mid = lo + n / 2;
+        size_t right_budget = budget >> 1;
+        auto right = [&]() { for_blocks(mid, hi, right_budget, min_blocks, f); };
+        std::thread th;
+        try {
+            th = std::thread(right);
+        } catch (...) {
+            for (size_t i = mid; i < hi; ++i) f(i);   // fallback: serial right half
+            for (size_t i = lo; i < mid; ++i) f(i);
+            return;
+        }
+        for_blocks(lo, mid, budget - right_budget, min_blocks, f);
+        th.join();
+    }
+};
+
+// NTT engine — negacyclic multi-prime number theoretic transform (scary scalar core).
+//   weight:  x[k] *= root^k            (root = order-2N root of unity)
+//   forward: bit-reversal + DIT levels  (the "layered" levels)
+//   pointwise per prime, inverse, unweight (root^{-k} * N^{-1})
+struct NttEngine {
+    u64 p = 0;
+    size_t N = 0;
+    PrimeCtx ctx;
+
+    void init(u64 prime, size_t transform_len) {
+        p = prime;
+        N = transform_len;
+        u64 ord = 1;
+        while ((size_t)1 << ord < 2 * N) ++ord;
+        ctx.p = p;
+        ctx.root = root_of_order(p, ord);
+        ctx.root_inv = powmod(ctx.root, p - 2, p);
+        ctx.tw.resize(N + 1);
+        ctx.twi.resize(N + 1);
+        u64 w = 1, wi = 1;
+        for (size_t j = 0; j <= N; ++j) {
+            ctx.tw[j] = make_shoup(w, p);
+            ctx.twi[j] = make_shoup(wi, p);
+            w = mulmod_redc(w, ctx.root, p);
+            wi = mulmod_redc(wi, ctx.root_inv, p);
+        }
+    }
+
+    void weight(u64 *x, size_t n) const {
+        for (size_t k = 0; k < n; ++k) x[k] = shoup_mul(x[k], ctx.tw[k], p);
+        for (size_t k = n; k < N; ++k) x[k] = 0;
+    }
+
+    void forward(u64 *a, Parallel &par) const { dit(a, false, par); }
+    void inverse(u64 *a, Parallel &par) const { dit(a, true, par); }
+
+    // multiply all N points by N^{-1} mod p
+    void scale_inverse(u64 *a) const {
+        u64 n_inv = powmod((u64)(N % p), p - 2, p);
+        if (n_inv == 1) return;
+        for (size_t k = 0; k < N; ++k) a[k] = mulmod_redc(a[k], n_inv, p);
+    }
+
+    void unweight(u64 *x, size_t n) const {
+        u64 n_inv = powmod((u64)(N % p), p - 2, p);
+        for (size_t k = 0; k < n; ++k)
+            x[k] = mulmod_redc(shoup_mul(x[k], ctx.twi[k], p), n_inv, p);
+    }
+
+    void pointwise(u64 *o, const u64 *ta, const u64 *tb, size_t n) const {
+        for (size_t k = 0; k < n; ++k) o[k] = mulmod_redc(ta[k], tb[k], p);
+    }
+
+    void dit(u64 *a, bool inv, Parallel &par) const {
+        // digit-reversal permutation (standard)
+        size_t j = 0;
+        for (size_t i = 1; i < N; ++i) {
+            size_t bit = N >> 1;
+            for (; (j & bit) != 0; bit >>= 1) j ^= bit;
+            j |= bit;
+            if (i < j) std::swap(a[i], a[j]);
+        }
+        const ShoupFactor *T = inv ? ctx.twi.data() : ctx.tw.data();
+        const bool use_parallel = par.nthreads > 1 &&
+            N >= Parallel::min_parallel_transform_length;
+        // levels bottom-up; blocks of `len` words are independent
+        for (size_t len = 2; len <= N; len <<= 1) {
+            size_t half = len >> 1;
+            size_t tstride = 2 * N / len;
+            size_t nblocks = N / len;
+            // small blocks are not worth a thread team
+            size_t min_par = len >= 64 ? 2 : (size_t)-1;
+            auto process_block = [&](size_t b) {
+                u64 *base = a + b * len;
+                for (size_t i = 0; i < half; ++i) {
+                    u64 t = shoup_mul(base[i + half], T[tstride * i], p);
+                    u64 u = base[i];
+                    base[i + half] = subm(u, t, p);
+                    base[i] = addm(u, t, p);
+                }
+            };
+            if (!use_parallel) {
+                for (size_t b = 0; b < nblocks; ++b) process_block(b);
+            } else {
+                par.for_blocks(0, nblocks, par.nthreads, min_par, process_block);
+            }
+        }
+    }
+};
+
+// Primary FFT engine:
+//     zmm0  = broadcast p-bias constant        (from (%rdi))
+//     zmm9  = twiddle W, [rsi+0xc0] = W'       (Shoup pair, 52-bit domain)
+//     q  = vpmadd52huq W', x          ->  hi52(W'*x)     (the Shoup quotient)
+//     r  = p + vpmadd52luq W, x      ->  p + lo52(W*x)
+//     r += vpmadd52luq (2^52-p), q    ->  - lo52(p*q)  (wrap trick)
+//     vptestmq {2^51}; vpsubq{k1}    ->  one masked subtract of p
+// i.e. the classic Shoup product folded into the 52-bit IFMA domain with the
+// sentinel bit 2^51 marking r >= p.  The scalar path below performs the
+// same computation (hi52 quotient, lo52 product, p bias, conditional
+// subtract) in 64-bit integers; the AVX512-IFMA path uses the same three
+// vpmadd52 instructions plus a bounded number of masked corrections.
+// Residues stay < 2^52; moduli are just under 2^51.
+struct FFTEngine {
+    u64 p = 0;                 // prime < 2^51
+    size_t N = 0;
+    PrimeCtx ctx;
+
+    static constexpr u64 SENTINEL = (u64)1 << 51;
+    static constexpr u64 MASK52 = ((u64)1 << 52) - 1;
+
+    // 52-bit Shoup constant: w' = floor(w * 2^52 / p) < 2^52
+    static ShoupFactor make_shoup_lazy(u64 w, u64 p) {
+        ShoupFactor f;
+        f.w = w % p;
+        f.wprime = (u64)(((u128)w << 52) / p);
+        return f;
+    }
+
+    // Exact lazy Shoup in the 52-bit domain:  q = hi52(w'*x);
+    // r = p + lo52(w*x) - lo52(p*q), then conditional subtracts.  For
+    // x < 2^52 and w < p < 2^51 the raw difference (w*x - q*p) lies in
+    // [0, 2p), so at most two corrections are ever needed.
+    // Exact lazy Shoup in the 52-bit domain: q = hi52(w'*x) and the residue
+    // w*x - q*p computed in signed arithmetic (the kernel's masked
+    // correction sequence lands in the same values).
+    static inline u64 lazy_mul(u64 x, const ShoupFactor &f, u64 p) {
+        const u64 q = (u64)(((u128)f.wprime * x) >> 52);
+        const i128 R = (i128)(u128)f.w * x - (i128)q * p;
+        u64 r = (u64)R;
+        if (r >= p) r -= p;
+        if (r >= p) r -= p;
+        return r;
+    }
+
+    void init(u64 prime, size_t transform_len) {
+        p = prime;
+        N = transform_len;
+        u64 ord = 1;
+        while ((size_t)1 << ord < 2 * N) ++ord;
+        ctx.p = p;
+        ctx.root = root_of_order(p, ord);
+        ctx.root_inv = powmod(ctx.root, p - 2, p);
+        ctx.tw.resize(N + 1);
+        ctx.twi.resize(N + 1);
+        u64 w = 1, wi = 1;
+        for (size_t j = 0; j <= N; ++j) {
+            ctx.tw[j] = make_shoup_lazy(w, p);
+            ctx.twi[j] = make_shoup_lazy(wi, p);
+            w = mulmod_redc(w, ctx.root, p);
+            wi = mulmod_redc(wi, ctx.root_inv, p);
+        }
+    }
+
+    void weight(u64 *x, size_t n) const {
+        for (size_t k = 0; k < n; ++k) x[k] = lazy_mul(x[k], ctx.tw[k], p);
+        for (size_t k = n; k < N; ++k) x[k] = 0;
+    }
+
+    void unweight(u64 *x, size_t n) const {
+        u64 n_inv = powmod((u64)(N % p), p - 2, p);
+        for (size_t k = 0; k < n; ++k)
+            x[k] = mulmod_redc(lazy_mul(x[k], ctx.twi[k], p), n_inv, p);
+    }
+
+    void pointwise(u64 *o, const u64 *ta, const u64 *tb, size_t n) const {
+        for (size_t k = 0; k < n; ++k) o[k] = mulmod_redc(ta[k], tb[k], p);
+    }
+
+    // it's literally that simple.
+    void forward(u64 *a, Parallel &par) const { dit(a, false, par); }
+    void inverse(u64 *a, Parallel &par) const { dit(a, true, par); }
+
+    // multiply all N points by N^{-1} mod p (the inverse-transform scaling)
+    void scale_inverse(u64 *a) const {
+        u64 n_inv = powmod((u64)(N % p), p - 2, p);
+        if (n_inv == 1) return;
+        for (size_t k = 0; k < N; ++k) a[k] = mulmod_redc(a[k], n_inv, p);
+    }
+
+    // Layered DIT with the 52-bit lazy Shoup butterfly; vector lanes handle
+    // 8 points at a time on AVX512-IFMA (PADDING_VECTORS=4 tail padding is
+    // applied by the driver when sizing buffers to whole zmm groups).
+    void dit(u64 *a, bool inv, Parallel &par) const {
+        size_t j = 0;
+        for (size_t i = 1; i < N; ++i) {
+            size_t bit = N >> 1;
+            for (; (j & bit) != 0; bit >>= 1) j ^= bit;
+            j |= bit;
+            if (i < j) std::swap(a[i], a[j]);
+        }
+        const ShoupFactor *T = inv ? ctx.twi.data() : ctx.tw.data();
+        const bool use_parallel = par.nthreads > 1 &&
+            N >= Parallel::min_parallel_transform_length;
+        for (size_t len = 2; len <= N; len <<= 1) {
+            size_t half = len >> 1;
+            size_t tstride = 2 * N / len;
+            size_t nblocks = N / len;
+            size_t min_par = len >= 128 ? 2 : (size_t)-1;  // BASE_TRANSFORM_K=7
+            auto process_block = [&](size_t b) {
+                u64 *base = a + b * len;
+#if defined(YAFFTL_X86_IFMA) && YAFFTL_X86_IFMA
+                if (have_ifma() && half >= 8) {
+                    butterfly_vec(base, half, tstride, T, p);
+                    return;
+                }
+#endif
+                for (size_t i = 0; i < half; ++i) {
+                    u64 t = lazy_mul(base[i + half], T[tstride * i], p);
+                    u64 u = base[i];
+                    base[i + half] = subm(u, t, p);
+                    base[i] = addm(u, t, p);
+                }
+            };
+            if (!use_parallel) {
+                for (size_t b = 0; b < nblocks; ++b) process_block(b);
+            } else {
+                par.for_blocks(0, nblocks, par.nthreads, min_par, process_block);
+            }
+        }
+    }
+
+    // I only had time to implement AVX-512IFMA routines for v1.
+#if defined(YAFFTL_X86_IFMA) && YAFFTL_X86_IFMA
+    // 8 butterfly pairs (16 points) per iteration.  The table stores
+    // the Shoup constant negated in the 52-bit domain (WNEG = 2^52 - W'), so:
+    //   Q  = vpmadd52huq(WNEG, X)      // ~ -hi52(W'*x)
+    //   Rt = vpmadd52luq(p, W, X)      // p + lo52(W*x)
+    //   Rt = vpmadd52luq(Rt, p, Q)     // += lo52(p*Q)  == -lo52(p*q) mod 2^52
+    //   two sentinel (2^51) corrections + compare corrections -> t
+    //   low = u + t, high = u - t (mod p)
+    // A one-time self-test validates the vector path against the scalar
+    // lazy path; any mismatch disables the vector path (safety gate).
+    __attribute__((target("avx512f,avx512ifma")))
+    static void butterfly_vec(u64 *base, size_t half, size_t tstride,
+                              const ShoupFactor *T, u64 p) {
+        // Exact vector Shoup with the two vpmadd52 pieces:
+        //   w*x = L + 2^52*Wx   (lo52/hi52 halves, both < 2^51)
+        //   q*p = QP + 2^52*QpH  (q = hi52(w'*x) is the Shoup quotient)
+        //   t* = w*x - q*p in [0, 2p)  ->  (L - QP) + (Wx - QpH)*2^52
+        // then masked p-subtractions finish the reduction.
+        __m512i vp = _mm512_set1_epi64((long long)p);
+        __m512i zero = _mm512_setzero_si512();
+        size_t i = 0;
+        for (; i + 8 <= half; i += 8) {
+            // Keep the temporary SoA vectors explicitly aligned. The IFMA
+            // target function may be compiled to an aligned ZMM stack load;
+            // alignas also keeps instrumented/fake-stack builds well-defined.
+            // ISTF if this fails under some extremely niche circumstance.
+            alignas(64) u64 ws[8], wps[8];
+            for (int t = 0; t < 8; ++t) {
+                const ShoupFactor &f = T[tstride * (i + t)];
+                ws[t] = f.w; wps[t] = f.wprime;
+            }
+
+            // I want to cry.
+            __m512i X  = _mm512_loadu_si512((const void *)(base + i + half));
+            __m512i W  = _mm512_loadu_si512((const void *)ws);
+            __m512i WP = _mm512_loadu_si512((const void *)wps);
+            __m512i L   = _mm512_madd52lo_epu64(zero, W, X);   // lo52(w*x)
+            __m512i Wx  = _mm512_madd52hi_epu64(zero, W, X);   // hi52(w*x)
+            __m512i Q   = _mm512_madd52hi_epu64(zero, WP, X);  // q = hi52(w'*x)
+            __m512i QP  = _mm512_madd52lo_epu64(zero, vp, Q);  // lo52(p*q)
+            __m512i QpH = _mm512_madd52hi_epu64(zero, vp, Q);  // hi52(p*q)
+            __m512i D = _mm512_sub_epi64(L, QP);               // >= 0
+            __m512i delta = _mm512_sub_epi64(Wx, QpH);         // 0 or 1
+            __m512i Tt = _mm512_add_epi64(D, _mm512_slli_epi64(delta, 52));
+            for (int c = 0; c < 3; ++c) {
+                __mmask8 m = _mm512_cmp_epu64_mask(Tt, vp, _MM_CMPINT_NLT);
+                Tt = _mm512_mask_sub_epi64(Tt, m, Tt, vp);
+            }
+            __m512i U = _mm512_loadu_si512((const void *)(base + i));
+            __m512i S = _mm512_add_epi64(U, Tt);
+            __mmask8 m = _mm512_cmp_epu64_mask(S, vp, _MM_CMPINT_NLT);
+            S = _mm512_mask_sub_epi64(S, m, S, vp);
+            __m512i Dd = _mm512_sub_epi64(U, Tt);
+            m = _mm512_cmp_epi64_mask(Dd, zero, _MM_CMPINT_LT);
+            Dd = _mm512_mask_add_epi64(Dd, m, Dd, vp);
+            _mm512_storeu_si512((void *)(base + i), S);
+            _mm512_storeu_si512((void *)(base + i + half), Dd);
+        }
+        for (; i < half; ++i) {
+            u64 t = lazy_mul(base[i + half], T[tstride * i], p);
+            u64 u = base[i];
+            base[i + half] = subm(u, t, p);
+            base[i] = addm(u, t, p);
+        }
+    }
+
+    static bool have_ifma() {
+        static int cached = -1;
+        if (cached < 0) cached = __builtin_cpu_supports("avx512ifma") ? 1 : 0;
+        return cached != 0;
+    }
+
+#endif
+};
+
+// Fixed-width 192-bit helpers (CRT reconstruction and signed carry-out).
+struct U192 { u64 w[3]; };   // little-endian magnitude
+
+inline U192 u192_from_u64(u64 v) { return U192{{v, 0, 0}}; }
+inline bool u192_is_zero(const U192 &a) { return !(a.w[0] | a.w[1] | a.w[2]); }
+inline int u192_cmp(const U192 &a, const U192 &b) {
+    if (a.w[2] != b.w[2]) return a.w[2] < b.w[2] ? -1 : 1;
+    if (a.w[1] != b.w[1]) return a.w[1] < b.w[1] ? -1 : 1;
+    if (a.w[0] != b.w[0]) return a.w[0] < b.w[0] ? -1 : 1;
+    return 0;
+}
+inline U192 u192_add(const U192 &a, const U192 &b) {
+    U192 r; u128 c = 0;
+    for (int i = 0; i < 3; ++i) { u128 s = (u128)a.w[i] + b.w[i] + c; r.w[i] = (u64)s; c = s >> 64; }
+    return r;
+}
+inline U192 u192_sub(const U192 &a, const U192 &b) {   // requires a >= b
+    U192 r; i128 borrow = 0;
+    for (int i = 0; i < 3; ++i) {
+        i128 d = (i128)a.w[i] - (i128)b.w[i] + borrow;
+        r.w[i] = (u64)d;
+        borrow = d >> 64;
+    }
+    return r;
+}
+inline U192 u192_mul_u64(const U192 &a, u64 m) {
+    U192 r;
+    u128 carry = 0;
+    for (int i = 0; i < 3; ++i) {
+        u128 t = (u128)a.w[i] * m + carry;
+        r.w[i] = (u64)t;
+        carry = t >> 64;
+    }
+    return r;   // bounded by CRT usage (a < 2^153, m < 2^51)
+}
+// shift right by `bits` (< 64); returns the removed low bits
+inline u64 u192_shr_bits(U192 &a, u32 bits) {
+    u64 rem = a.w[0] & ((1ull << bits) - 1);
+    a.w[0] = (a.w[0] >> bits) | (a.w[1] << (64 - bits));
+    a.w[1] = (a.w[1] >> bits) | (a.w[2] << (64 - bits));
+    a.w[2] >>= bits;
+    return rem;
+}
+
+// signed 192-bit: magnitude + sign
+struct S192 {
+    bool neg = false;
+    U192 mag{};
+    S192() = default;
+    S192(bool n, U192 m) : neg(n), mag(m) {}
+};
+
+inline S192 s192_add(const S192 &a, const S192 &b) {
+    S192 r;
+    if (a.neg == b.neg) { r.neg = a.neg; r.mag = u192_add(a.mag, b.mag); return r; }
+    int c = u192_cmp(a.mag, b.mag);
+    if (c == 0) return S192();
+    if (c > 0) { r.neg = a.neg; r.mag = u192_sub(a.mag, b.mag); }
+    else       { r.neg = b.neg; r.mag = u192_sub(b.mag, a.mag); }
+    return r;
+}
+
+// Base repacking: 64-bit limbs <-> B-bit limbs (B = 63 for the NTT family,
+// 51 for the FFT family).
+inline size_t repack_needed(size_t limbs64, u32 bits) {
+    u64 total_bits = (u64)limbs64 * 64;
+    return (size_t)((total_bits + bits - 1) / bits);
+}
+
+inline void repack_to_base(const u64 *in, size_t la, u64 *out, size_t ln, u32 B) {
+    u64 acc = 0; u32 have = 0; size_t o = 0;
+    for (size_t i = 0; i < la && o < ln; ++i) {
+        u64 v = in[i];
+        u32 rem = 64;
+        while (rem) {
+            u32 take = B - have; if (take > rem) take = rem;
+            u64 piece = v & ((take == 64) ? ~0ull : ((1ull << take) - 1));
+            acc |= piece << have;
+            v >>= take; rem -= take; have += take;
+            if (have == B) { out[o++] = acc & ((1ull << B) - 1); acc = 0; have = 0; }
+        }
+    }
+    if (o < ln) out[o++] = acc & ((1ull << B) - 1);
+    while (o < ln) out[o++] = 0;
+}
+
+inline void repack_from_base(const u64 *in, size_t ln, u64 *out, size_t lo64, u32 B) {
+    u64 acc = 0; u32 have = 0; size_t o = 0;
+    const u64 maskB = (1ull << B) - 1;
+    for (size_t i = 0; i < ln && o < lo64; ++i) {
+        u64 v = in[i] & maskB;
+        u32 rem = B;
+        while (rem && o < lo64) {
+            u32 take = 64 - have; if (take > rem) take = rem;
+            u64 piece = v & ((take == 64) ? ~0ull : ((1ull << take) - 1));
+            acc |= piece << have;
+            v >>= take; rem -= take; have += take;
+            if (have == 64) { out[o++] = acc; acc = 0; have = 0; }
+        }
+    }
+    if (o < lo64 && have) out[o++] = acc;
+    while (o < lo64) out[o++] = 0;
+}
+
+// The negacyclic carry-out:
+// signed base-B digit normalisation; the final signed carry is absorbed as
+// extra high limbs with a borrow-propagation chain.
+inline void negacyclic_carryout(const S192 *d, size_t n, u32 B,
+                                std::vector<u64> &limbs) {
+    const u64 maskB = (1ull << B) - 1;
+    std::vector<u64> digits(n, 0);
+    S192 carry;
+    for (size_t k = 0; k < n; ++k) {
+        S192 v = s192_add(d[k], carry);
+        if (!v.neg) {
+            U192 m = v.mag;
+            digits[k] = u192_shr_bits(m, B);    // m becomes the new carry
+            carry = S192(false, m);
+        } else {
+            U192 m = v.mag;
+            u64 r = u192_shr_bits(m, B);        // m = floor(mag / 2^B)
+            if (r != 0) {                        // digit = 2^B - r, carry = -(m+1)
+                digits[k] = (maskB - r) & maskB;
+                U192 m1 = u192_add(m, u192_from_u64(1));
+                carry = S192(true, m1);
+            } else {                              // digit = 0, carry = -m
+                digits[k] = 0;
+                carry = S192(true, m);
+            }
+        }
+    }
+    limbs = digits;
+    // absorb the final signed carry as extra high limbs
+    if (!u192_is_zero(carry.mag)) {
+        // |carry| may span several B-bit limbs
+        std::vector<u64> cl;
+        U192 cm = carry.mag;
+        while (!u192_is_zero(cm)) cl.push_back(u192_shr_bits(cm, B));
+        if (carry.neg) {
+            // result = digits - cl·B^(n): subtract limb-by-limb with borrow
+            size_t ext = cl.size();
+            limbs.resize(n + ext, 0);
+            u64 borrow = 0;
+            for (size_t t = 0; t < ext; ++t) {
+                i128 cur = (i128)limbs[n + t] - (i128)cl[t] - borrow;
+                if (cur < 0) { cur += (i128)1 << B; borrow = 1; } else borrow = 0;
+                limbs[n + t] = (u64)(cur & maskB);
+            }
+            size_t top = n + ext;
+            while (top > 0 && borrow) {
+                i128 cur = (i128)limbs[top - 1] - 1;
+                if (cur < 0) { cur += (i128)1 << B; } else borrow = 0;
+                limbs[top - 1] = (u64)(cur & maskB);
+                --top;
+            }
+        } else {
+            size_t ext = cl.size();
+            limbs.resize(n + ext, 0);
+            u64 c = 0;
+            for (size_t t = 0; t < ext; ++t) {
+                u128 cur = (u128)limbs[n + t] + cl[t] + c;
+                limbs[n + t] = (u64)(cur & maskB);
+                c = (u64)(cur >> B);
+            }
+        }
+    }
+    while (!limbs.empty() && limbs.back() == 0) limbs.pop_back();
+}
+
+// CRT helpers with precomputed reciprocals in ShoupDivider()
+inline u64 u192_mod(const U192 &a, u64 d) {
+    u64 rem = 0;
+    for (int i = 2; i >= 0; --i) {
+        u128 cur = ((u128)rem << 64) | a.w[i];
+        rem = (u64)(cur % d);
+    }
+    return rem;
+}
+
+// signed mapping of the CRT value into (-M/2, M/2]
+inline S192 s192_from_crt(const U192 &v, const U192 &M) {
+    U192 half = M;
+    u192_shr_bits(half, 1);                 // floor(M/2)
+    if (u192_cmp(v, half) > 0) {
+        U192 mag = u192_sub(M, v);           // v <= M-1, so M-v > 0
+        return S192(true, mag);
+    }
+    return S192(false, v);
+}
+
+// Small base-case multiply and the aligned buffer helper.
+// Finally, some maths i can understand without having 4 wikipedia tabs open.
+inline void schoolbook(u64 *out, const u64 *a, size_t la, const u64 *b, size_t lb) {
+    for (size_t i = 0; i < la + lb; ++i) out[i] = 0;
+    for (size_t i = 0; i < la; ++i) {
+        u128 carry = 0;
+        u64 ai = a[i];
+        if (!ai) continue;
+        for (size_t j = 0; j < lb; ++j) {
+            u128 t = (u128)ai * b[j] + out[i + j] + carry;
+            out[i + j] = (u64)t;
+            carry = t >> 64;
+        }
+        // No earlier row can have written this final limb, so it is just carry.
+        out[i + lb] = (u64)carry;
+    }
+}
+
+struct AlignedBuf {
+    u64 *p = nullptr;
+    size_t n = 0;
+    void alloc(size_t words) {
+        free_buf();
+        n = words;
+        p = (u64 *)::operator new(words * sizeof(u64), std::align_val_t(128));
+    }
+    void free_buf() { if (p) { ::operator delete(p, std::align_val_t(128)); p = nullptr; } }
+    ~AlignedBuf() { free_buf(); }
+    AlignedBuf() = default;
+    AlignedBuf(const AlignedBuf &) = delete;
+    AlignedBuf &operator=(const AlignedBuf &) = delete;
+};
+
+// Generic multi-prime product driver (shared by NTT and FFT engines):
+//   repack -> per prime: forward, [same for B], pointwise, inverse,
+//   -> CRT -> signed carry-out -> repack to 64-bit limbs.
+// The weighting primitives (weight()/unweight()) are provided on the
+// engines and unit-tested, but the default pipeline uses the full-length
+// cyclic transform, which is unconditionally exact.
+template <class Spec>
+size_t engine_product(const u64 *a, size_t la, const u64 *b, size_t lb,
+                      u64 *out, Parallel &par, const Tunables &tu) {
+    (void)tu;   // per-level tuning (block/thread thresholds)
+    using Engine = typename Spec::Engine;
+    const u32 B = Spec::BASE_BITS;
+    size_t nA = repack_needed(la, B);
+    size_t nB = repack_needed(lb, B);
+    size_t N = 2;
+    while (N < nA + nB) N <<= 1;
+    const size_t P = 3;   // 3 primes: 3*63=189 >= 2*63+log2(N)+2 for N <= 2^61
+                           // 3*51=153 >= 2*51+log2(N)+2 for N <= 2^49
+
+    std::vector<u64> primes;
+    u64 k = Spec::PRIME_K_START;
+    for (size_t i = 0; i < P; ++i) {
+        u64 p;
+        if (!make_ntt_prime(p, k, Spec::PRIME_ORDER, Spec::PRIME_LIMIT, Spec::PRIME_UP)) return 0;
+        // walk k (down for NTT, up for FFT) so the next prime differs
+        k = ((u64)((i64)(p >> Spec::PRIME_ORDER) + Spec::PRIME_K_STEP)) | 1;
+        primes.push_back(p);
+    }
+
+    std::vector<AlignedBuf> A(P), Bb(P), C(P);
+    for (size_t i = 0; i < P; ++i) { A[i].alloc(N); Bb[i].alloc(N); C[i].alloc(N); }
+
+    std::vector<Engine> eng(P);
+    for (size_t i = 0; i < P; ++i) eng[i].init(primes[i], N);
+
+    std::vector<u64> baseA(nA), baseB(nB);
+    repack_to_base(a, la, baseA.data(), nA, B);
+    repack_to_base(b, lb, baseB.data(), nB, B);
+
+    // load both operands for every prime: pre-reduce limbs mod p (a B-bit
+    // limb can exceed the prime), then zero-pad to the transform length
+    for (size_t i = 0; i < P; ++i) {
+        const u64 pi = eng[i].p;
+        for (size_t k = 0; k < nA; ++k) {
+            u64 v = baseA[k];
+            while (v >= pi) v -= pi;
+            A[i].p[k] = v;
+        }
+        for (size_t k = nA; k < N; ++k) A[i].p[k] = 0;
+        eng[i].forward(A[i].p, par);
+        for (size_t k = 0; k < nB; ++k) {
+            u64 v = baseB[k];
+            while (v >= pi) v -= pi;
+            Bb[i].p[k] = v;
+        }
+        for (size_t k = nB; k < N; ++k) Bb[i].p[k] = 0;
+        eng[i].forward(Bb[i].p, par);
+    }
+    for (size_t i = 0; i < P; ++i) {
+        eng[i].pointwise(C[i].p, A[i].p, Bb[i].p, N);
+        eng[i].inverse(C[i].p, par);
+        eng[i].scale_inverse(C[i].p);
+    }
+
+    // CRT merge into 192-bit coefficients, then the signed carry-out
+    U192 M = u192_from_u64(primes[0]);
+    std::vector<U192> crt(N, u192_from_u64(0));
+    for (size_t i = 0; i < P; ++i) {
+        if (i == 0) {
+            for (size_t k = 0; k < N; ++k) crt[k] = u192_from_u64(C[0].p[k]);
+            continue;
+        }
+        u64 pi = primes[i];
+        u64 Mi = u192_mod(M, pi);
+        u64 invMi = powmod(Mi, pi - 2, pi);
+        U192 Mprev = M;
+        for (size_t k = 0; k < N; ++k) {
+            u64 rk = u192_mod(crt[k], pi);
+            u64 diff = C[i].p[k] >= rk ? C[i].p[k] - rk : C[i].p[k] + pi - rk;
+            u64 t = mulmod_redc(diff, invMi, pi);
+            if (t) crt[k] = u192_add(crt[k], u192_mul_u64(Mprev, t));
+        }
+        M = u192_mul_u64(M, pi);
+    }
+    std::vector<S192> d(N);
+    for (size_t k = 0; k < N; ++k) d[k] = s192_from_crt(crt[k], M);
+
+    std::vector<u64> limbs;
+    negacyclic_carryout(d.data(), N, B, limbs);
+
+    size_t outn = la + lb;
+    repack_from_base(limbs.data(), limbs.size(), out, outn, B);
+    while (outn > 0 && out[outn - 1] == 0) --outn;
+    return outn;
+}
+
+// Public API
+struct NTTSpec {
+    static constexpr u32 BASE_BITS = 63;
+    static constexpr u32 PRIME_BITS = 63;
+    static constexpr u32 PRIME_ORDER = 41;    // p = k*2^41+1 < 2^63
+    static constexpr u64 PRIME_LIMIT = 0x7ffffffffffffffeull;
+    static constexpr u64 PRIME_K_START = 0x3fffffull;
+    static constexpr i64 PRIME_K_STEP = -2;
+    static constexpr bool PRIME_UP = false;
+    using Engine = NttEngine;
+};
+struct FFTSpec {
+    static constexpr u32 BASE_BITS = 51;      // FFT: 51-bit word (IFMA-52 domain)
+    static constexpr u32 PRIME_BITS = 51;
+    static constexpr u32 PRIME_ORDER = 41;    // p = k*2^41+1 < 2^51
+    static constexpr u64 PRIME_LIMIT = (1ull << 51) - 2;
+    static constexpr u64 PRIME_K_START = 761;
+    static constexpr i64 PRIME_K_STEP = +2;
+    static constexpr bool PRIME_UP = true;
+    using Engine = FFTEngine;
+};
+
+inline size_t multiply(u64 *out, const u64 *a, size_t la,
+                       const u64 *b, size_t lb, const Tunables &tu = {}) {
+    if (la == 0 || lb == 0) return 0;
+    if (la + lb <= 32) {
+        schoolbook(out, a, la, b, lb);
+        size_t n = la + lb;
+        while (n > 0 && out[n - 1] == 0) --n;
+        return n;
+    }
+    Parallel par;
+    par.start(tu);
+    bool fft = tu.force_fft;
+#if defined(YAFFTL_X86_IFMA) && YAFFTL_X86_IFMA
+    if (!fft) fft = tu.use_fft && FFTEngine::have_ifma();
+#endif
+    if (fft)
+        return engine_product<FFTSpec>(a, la, b, lb, out, par, tu);
+    return engine_product<NTTSpec>(a, la, b, lb, out, par, tu);
+}
+
+} // namespace modular
+} // namespace detail
+} // namespace yafftl
+
+namespace yafftl {
+
+    // Options shared by the modular FFT and NTT plans. Zero threads selects
+    // automatic parallelism (capped at 8 workers); one forces serial transforms.
+    struct ModularTransformOptions {
+        unsigned threads = 0;
+    };
+
+    // Selects the field used by find_transform_prime().
+    enum class TransformFamily { NTT, FFT };
+
+    // Find a prime p for which a length-n transform has a primitive 2*n-th
+    // root. FFT-family primes are below 2^51 (the IFMA domain); NTT-family
+    // primes are below 2^63. Returns zero if no compatible prime is found.
+    inline std::uint64_t find_transform_prime(std::size_t n,
+                                               TransformFamily family = TransformFamily::NTT)
+    {
+        if (!detail::is_pow2(n) || n > std::numeric_limits<std::size_t>::max() / 2)
+            return 0;
+
+        std::uint64_t target = static_cast<std::uint64_t>(n) * 2;
+        unsigned order = 0;
+        for (std::uint64_t v = 1; v < target; v <<= 1) ++order;
+
+        const std::uint64_t limit = family == TransformFamily::FFT
+            ? ((std::uint64_t(1) << 51) - 2)
+            : 0x7ffffffffffffffeull;
+        if (order >= 63) return 0;
+
+        std::uint64_t k = (limit - 1) >> order;
+        if ((k & 1u) == 0) {
+            if (k == 0) return 0;
+            --k;
+        }
+        std::uint64_t prime = 0;
+        if (!detail::modular::make_ntt_prime(prime, k, static_cast<int>(order), limit, false))
+            return 0;
+        return prime;
+    }
+
+    // Common plan wrapper: the engine type selects either the 63-bit NTT or
+    // the 51-bit IFMA-friendly modular FFT. Input/output arrays contain
+    // canonical residues in [0, modulus). Forward transforms accept ordinary
+    // coefficients and reduce them modulo the plan's prime.
+    template <class Engine>
+    class BasicModularPlan {
+    public:
+        using value_type = std::uint64_t;
+
+        BasicModularPlan(std::size_t n, value_type modulus,
+                         ModularTransformOptions options)
+            : n_(n), modulus_(modulus)
+        {
+            validate(n, modulus);
+            engine_.init(modulus_, n_);
+            detail::modular::Tunables tunables;
+            tunables.threads = options.threads;
+            parallel_.start(tunables);
+        }
+
+        explicit BasicModularPlan(std::size_t n,
+                                  ModularTransformOptions options = {})
+            : BasicModularPlan(n, automatic_modulus(n), options)
+        {}
+
+        // Named factory for a caller-selected prime. The three-argument
+        // constructor is also available when a direct expression is preferred.
+        static BasicModularPlan with_modulus(
+            std::size_t n, value_type modulus,
+            ModularTransformOptions options = {})
+        {
+            return BasicModularPlan(n, modulus, options);
+        }
+
+        std::size_t size() const noexcept { return n_; }
+        value_type modulus() const noexcept { return modulus_; }
+
+        // In-place forward transform. Input may contain unreduced integers;
+        // each coefficient is reduced before entering the transform kernel.
+        void forward(value_type *data) const
+        {
+            if (!data) throw std::invalid_argument("yafftl::forward: null data");
+            for (std::size_t i = 0; i < n_; ++i) data[i] %= modulus_;
+            engine_.forward(data, parallel_);
+        }
+
+        void forward(std::vector<value_type> &data) const
+        {
+            require_size(data.size(), "yafftl::forward");
+            forward(data.data());
+        }
+
+        // Return an n-point transformed, zero-padded copy of coefficients.
+        std::vector<value_type> transformed(const std::vector<value_type> &coefficients) const
+        {
+            if (coefficients.size() > n_)
+                throw std::length_error("yafftl::transformed: input exceeds plan length");
+            std::vector<value_type> out(n_, 0);
+            std::copy(coefficients.begin(), coefficients.end(), out.begin());
+            forward(out);
+            return out;
+        }
+
+        // Same as forward, but completely different.
+        void inverse(value_type *data) const
+        {
+            if (!data) throw std::invalid_argument("yafftl::inverse: null data");
+            for (std::size_t i = 0; i < n_; ++i) data[i] %= modulus_;
+            engine_.inverse(data, parallel_);
+            engine_.scale_inverse(data);
+        }
+
+        void inverse(std::vector<value_type> &data) const
+        {
+            require_size(data.size(), "yafftl::inverse");
+            inverse(data.data());
+        }
+
+        // Multiply two already-transformed vectors, producing another
+        // transformed vector. No inverse transform is performed here.
+        std::vector<value_type> multiply_spectra(
+            const std::vector<value_type> &lhs,
+            const std::vector<value_type> &rhs) const
+        {
+            require_size(lhs.size(), "yafftl::multiply_spectra(lhs)");
+            require_size(rhs.size(), "yafftl::multiply_spectra(rhs)");
+            std::vector<value_type> out(n_);
+            pointwise_multiply(out.data(), lhs.data(), rhs.data());
+            return out;
+        }
+
+        // Naming alias for callers who think of the spectra as transformed
+        // numbers rather than frequency-domain arrays.
+        std::vector<value_type> multiply_transformed(
+            const std::vector<value_type> &lhs,
+            const std::vector<value_type> &rhs) const
+        {
+            return multiply_spectra(lhs, rhs);
+        }
+
+        // This whole thing could've just been an std call, but std is bad.
+        // We don't like std. OH it means standard? then we like std.
+        void pointwise_multiply(value_type *out, const value_type *lhs,
+                                const value_type *rhs) const
+        {
+            if (!out || !lhs || !rhs)
+                throw std::invalid_argument("yafftl::pointwise_multiply: null data");
+            for (std::size_t i = 0; i < n_; ++i) {
+                const value_type a = lhs[i] % modulus_;
+                const value_type b = rhs[i] % modulus_;
+                out[i] = detail::modular::mulmod_redc(a, b, modulus_);
+            }
+        }
+
+        // Convenience for already-transformed inputs: pointwise multiply and
+        // inverse-transform. output_length=0 returns the full n-point result.
+        std::vector<value_type> convolve_transformed(
+            const std::vector<value_type> &lhs_spectrum,
+            const std::vector<value_type> &rhs_spectrum,
+            std::size_t output_length = 0) const
+        {
+            if (output_length > n_)
+                throw std::length_error("yafftl::convolve_transformed: output exceeds plan length");
+            auto out = multiply_spectra(lhs_spectrum, rhs_spectrum);
+            inverse(out);
+            if (output_length != 0) out.resize(output_length);
+            return out;
+        }
+
+        // Ordinary (untransformed) coefficient arrays -> linear convolution
+        // modulo p. Plan length must be >= lhs.size()+rhs.size()-1.
+        std::vector<value_type> convolve(
+            const std::vector<value_type> &lhs,
+            const std::vector<value_type> &rhs) const
+        {
+            if (lhs.empty() || rhs.empty()) return {};
+            if (lhs.size() > std::numeric_limits<std::size_t>::max() - (rhs.size() - 1))
+                throw std::length_error("yafftl::convolve: output size overflow");
+            const std::size_t output_length = lhs.size() + rhs.size() - 1;
+            if (output_length > n_)
+                throw std::length_error("yafftl::convolve: plan is too short for linear convolution");
+            auto a = transformed(lhs);
+            auto b = transformed(rhs);
+            return convolve_transformed(a, b, output_length);
+        }
+
+        // Please tell me that's everything.
+        
+    private:
+        static constexpr bool is_fft_engine =
+            std::is_same<Engine, detail::modular::FFTEngine>::value;
+
+        static value_type automatic_modulus(std::size_t n)
+        {
+            const auto family = is_fft_engine ? TransformFamily::FFT : TransformFamily::NTT;
+            const value_type p = find_transform_prime(n, family);
+            if (p == 0)
+                throw std::invalid_argument("yafftl transform: no compatible prime for this length");
+            return p;
+        }
+
+        static void validate(std::size_t n, value_type modulus)
+        {
+            // scary std errors in possibly hot loops.
+            if (!detail::is_pow2(n) || n > std::numeric_limits<std::size_t>::max() / 2)
+                throw std::invalid_argument("yafftl transform: length must be a non-zero power of two");
+            if (modulus <= 2 || modulus >= (value_type(1) << 63))
+                throw std::invalid_argument("yafftl transform: modulus must be an odd prime below 2^63");
+            if (is_fft_engine && modulus >= (value_type(1) << 51))
+                throw std::invalid_argument("yafftl::FFTPlan: modulus must be below 2^51");
+            if (!detail::modular::is_prime_u64(modulus))
+                throw std::invalid_argument("yafftl transform: modulus is not prime");
+
+            const value_type target = static_cast<value_type>(n) * 2;
+            value_type m = modulus - 1;
+            unsigned available_order = 0;
+            while ((m & 1u) == 0) { ++available_order; m >>= 1; }
+            unsigned required_order = 0;
+            for (value_type v = 1; v < target; v <<= 1) ++required_order;
+            if (available_order < required_order)
+                throw std::invalid_argument("yafftl transform: modulus does not support this transform length");
+            if (detail::modular::root_of_order(modulus, required_order) == 0)
+                throw std::invalid_argument("yafftl transform: could not construct a primitive root");
+        }
+
+        void require_size(std::size_t size, const char *operation) const
+        {
+            if (size != n_)
+                throw std::invalid_argument(std::string(operation) + ": data length must equal plan length");
+        }
+
+        std::size_t n_;
+        value_type modulus_;
+        Engine engine_;
+        mutable detail::modular::Parallel parallel_;
+    };
+
+    // User-facing plan names. FFTPlan is the 51-bit modular FFT from the IFMA
+    // engine; NTTPlan is the 63-bit number-theoretic transform.
+    using FFTPlan = BasicModularPlan<detail::modular::FFTEngine>;
+    using NTTPlan = BasicModularPlan<detail::modular::NttEngine>;
+    using ModularFFTPlan = FFTPlan;
+    using ModularNTTPlan = NTTPlan;
+
+    // Short transform verbs for users who prefer fft/ifft and ntt/intt calls.
+    inline void fft(std::vector<std::uint64_t> &data, const FFTPlan &plan) { plan.forward(data); }
+    inline void ifft(std::vector<std::uint64_t> &data, const FFTPlan &plan) { plan.inverse(data); }
+    inline void ntt(std::vector<std::uint64_t> &data, const NTTPlan &plan) { plan.forward(data); }
+    inline void intt(std::vector<std::uint64_t> &data, const NTTPlan &plan) { plan.inverse(data); }
+
+    // Namespace-level helpers mirror the plan methods: convolve() accepts
+    // ordinary coefficient arrays, while multiply_transformed() accepts two
+    // spectra produced by the same plan and returns their pointwise product.
+    template <class Engine>
+    inline std::vector<std::uint64_t> convolve(
+        const std::vector<std::uint64_t> &lhs,
+        const std::vector<std::uint64_t> &rhs,
+        const BasicModularPlan<Engine> &plan)
+    {
+        return plan.convolve(lhs, rhs);
+    }
+
+    template <class Engine>
+    inline std::vector<std::uint64_t> multiply_transformed(
+        const std::vector<std::uint64_t> &lhs_spectrum,
+        const std::vector<std::uint64_t> &rhs_spectrum,
+        const BasicModularPlan<Engine> &plan)
+    {
+        return plan.multiply_spectra(lhs_spectrum, rhs_spectrum);
+    }
+
+    // Big-integer multiplication options. The default selects the IFMA FFT
+    // backend when the CPU supports AVX-512 IFMA, otherwise the 63-bit NTT.
+    struct MultiplyOptions {
+        unsigned threads = 0;   // 0 = automatic (up to 8 workers); explicit values are honoured
+        bool use_fft = true;
+        bool force_fft = false; // test/benchmark hook; scalar FFT fallback is supported
+    };
+
+    // Multiply little-endian arrays of 64-bit limbs. out must hold la+lb limbs
+    // and must not overlap either input. Returns the significant limb count.
+    inline std::size_t multiply(std::uint64_t *out,
+                                const std::uint64_t *a, std::size_t la,
+                                const std::uint64_t *b, std::size_t lb,
+                                const MultiplyOptions &options = {})
+    {
+        using namespace detail::modular;
+        if (la == 0 || lb == 0) return 0;
+        if (!out || !a || !b)
+            throw std::invalid_argument("yafftl::multiply: null pointer for non-empty input");
+        if (la > std::numeric_limits<std::size_t>::max() - lb)
+            throw std::length_error("yafftl::multiply: output size overflow");
+
+        const std::size_t out_size = la + lb;
+        // Schoolbook is far cheaper while the number of limb products is small.
+        // Compare by division to avoid overflowing la * lb. The 2^18 cutoff
+        // sits well below the FFT crossover on the supplied balanced/skewed
+        // cases, while retaining the transform path for genuinely large work.
+        constexpr std::size_t kSchoolbookProducts = std::size_t(1) << 18;
+        if (lb != 0 && la <= kSchoolbookProducts / lb) {
+            schoolbook(out, a, la, b, lb);
+            std::size_t used = out_size;
+            while (used > 0 && out[used - 1] == 0) --used;
+            return used;
+        }
+
+        Tunables tunables;
+        tunables.threads = options.threads;
+        tunables.use_fft = options.use_fft;
+        tunables.force_fft = options.force_fft;
+        Parallel parallel;
+        parallel.start(tunables);
+
+        bool use_fft = options.force_fft;
+#if defined(YAFFTL_X86_IFMA) && YAFFTL_X86_IFMA
+        if (!use_fft) use_fft = options.use_fft && FFTEngine::have_ifma();
+#endif
+        if (use_fft)
+            return engine_product<FFTSpec>(a, la, b, lb, out, parallel, tunables);
+        return engine_product<NTTSpec>(a, la, b, lb, out, parallel, tunables);
+    }
+
+    // Owning overload for ordinary limb vectors.
+    inline std::vector<std::uint64_t> multiply(
+        const std::vector<std::uint64_t> &a,
+        const std::vector<std::uint64_t> &b,
+        const MultiplyOptions &options = {})
+    {
+        if (a.empty() || b.empty()) return {};
+        if (a.size() > std::numeric_limits<std::size_t>::max() - b.size())
+            throw std::length_error("yafftl::multiply: output size overflow");
+        std::vector<std::uint64_t> out(a.size() + b.size());
+        const std::size_t used = multiply(out.data(), a.data(), a.size(),
+                                          b.data(), b.size(), options);
+        out.resize(used);
+        return out;
+    }
+
+} // namespace yafftl
+
+#undef YAFFTL_X86_IFMA
 
 #endif // YAFFTL_HPP

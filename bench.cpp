@@ -1,5 +1,6 @@
-// usage: ./bench <check|sweep|cache|unaligned|denormal|api|conv|threads|twiddle|all> [max_log2=22] [sec_per_case=0.5]
+// usage: ./bench <check|sweep|cache|unaligned|denormal|api|conv|threads|twiddle|plan|modconv|mul|multhreads|setup|all> [max_log2=22] [sec_per_case=0.5]
 #include "yafftl.hpp"
+#include <algorithm>
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
@@ -64,6 +65,100 @@ static void check() {
     std::printf("check OK, worst error %g\n", worst);
 }
 
+using limbs = std::vector<std::uint64_t>;
+
+static limbs rand_limbs(size_t n, std::uint64_t seed = 0) {
+    std::mt19937_64 g(n + seed);
+    limbs v(n);
+    for (auto &x : v) x = g();
+    return v;
+}
+
+static yafftl::MultiplyOptions backend(const std::string &b, unsigned threads = 0) {
+    yafftl::MultiplyOptions o;
+    o.threads = threads;
+    o.use_fft = b != "ntt";
+    o.force_fft = b == "fft";
+    return o;
+}
+
+static limbs schoolbook_ref(const limbs &a, const limbs &b) {
+    limbs o(a.size() + b.size(), 0);
+    for (size_t i = 0; i < a.size(); ++i) {
+        unsigned __int128 c = 0;
+        for (size_t j = 0; j < b.size(); ++j) {
+            const auto t = static_cast<unsigned __int128>(a[i]) * b[j] + o[i + j] + c;
+            o[i + j] = static_cast<std::uint64_t>(t);
+            c = t >> 64;
+        }
+        o[i + b.size()] = static_cast<std::uint64_t>(c);
+    }
+    while (!o.empty() && !o.back()) o.pop_back();
+    return o;
+}
+
+static void fail(const char *what, size_t n) {
+    std::printf("FAIL %s n=%zu\n", what, n);
+    std::exit(1);
+}
+
+template <class Plan>
+static void check_plan(const char *what) {
+    for (int k = 1; k <= 11; ++k) {
+        const size_t n = size_t(1) << k;
+        const Plan plan(n);
+        const std::uint64_t p = plan.modulus();
+        limbs a = rand_limbs(n / 2), b = rand_limbs(n / 2, 1), want(n - 1, 0);
+        for (auto &x : a) x %= p;
+        for (auto &x : b) x %= p;
+        for (size_t i = 0; i < a.size(); ++i)
+            for (size_t j = 0; j < b.size(); ++j)
+                want[i + j] = (want[i + j] + static_cast<unsigned __int128>(a[i]) * b[j] % p) % p;
+        if (plan.convolve(a, b) != want) fail(what, n);
+        limbs r = a;
+        r.resize(n);
+        const limbs orig = r;
+        plan.forward(r);
+        plan.inverse(r);
+        if (r != orig) fail(what, n);
+    }
+}
+
+static void check_modular() {
+    check_plan<yafftl::FFTPlan>("FFTPlan");
+    check_plan<yafftl::NTTPlan>("NTTPlan");
+    for (size_t n : {1, 16, 17, 100, 1000, 4096})
+        for (bool ones : {false, true}) {
+            const limbs a = ones ? limbs(n, ~0ull) : rand_limbs(n);
+            const limbs b = ones ? limbs(n / 3 + 1, ~0ull) : rand_limbs(n / 3 + 1, 1);
+            const limbs want = schoolbook_ref(a, b);
+            for (const char *be : {"auto", "ntt", "fft"})
+                if (yafftl::multiply(a, b, backend(be)) != want) fail(be, n);
+        }
+    std::printf("modular check OK\n");
+}
+
+// Forward + inverse through a plan; residues stay canonical.
+template <class Plan>
+static void bench_plan(const char *name, int maxk) {
+    for (int k = 4; k <= maxk; k += 2) {
+        const size_t n = size_t(1) << k;
+        const Plan plan(n, yafftl::ModularTransformOptions{1});
+        limbs d = rand_limbs(n);
+        run(name, n, 2, [&] { plan.forward(d); plan.inverse(d); keep(d.data()); });
+    }
+}
+
+template <class Plan>
+static void bench_modconv(const char *name, int maxk) {
+    for (int k : {6, 10, 16, maxk}) {
+        const size_t n = size_t(1) << k;
+        const Plan plan(n, yafftl::ModularTransformOptions{1});
+        const limbs a = rand_limbs(n / 2), b = rand_limbs(n / 2, 1);
+        run(name, n, 3, [&] { auto c = plan.convolve(a, b); keep(c.data()); });
+    }
+}
+
 int main(int argc, char **argv) {
     const std::string mode = argc > 1 ? argv[1] : "all";
     const int maxk = argc > 2 ? std::atoi(argv[2]) : 22;
@@ -73,7 +168,7 @@ int main(int argc, char **argv) {
     auto on = [&](const char *s) { return mode == s || mode == "all"; };
     bool ran = false;
 
-    if (on("check")) { ran = true; check(); }
+    if (on("check")) { ran = true; check(); check_modular(); }
 
     // Every size: all leaf codelets, both radices, every cache level.
     if (on("sweep")) { ran = true;
@@ -162,6 +257,53 @@ int main(int argc, char **argv) {
                 yafftl::detail::build_twiddle_set(ts, n);
                 keep(ts.storage.data());
             });
+        }
+    }
+
+    // the new stuff (v1)
+
+    if (on("plan")) { ran = true;
+        bench_plan<yafftl::FFTPlan>("fftplan", maxk);
+        bench_plan<yafftl::NTTPlan>("nttplan", maxk);
+    }
+
+    if (on("modconv")) { ran = true;
+        bench_modconv<yafftl::FFTPlan>("fft_conv", maxk);
+        bench_modconv<yafftl::NTTPlan>("ntt_conv", maxk);
+    }
+
+    // Big-integer multiply. n = total input limbs. Capped at 2^18: it needs far more memory and time.
+    // "fft" uses IFMA where the CPU has it, otherwise the scalar fallback.
+    const int mulk = std::min(maxk, 18);
+    if (on("mul")) { ran = true;
+        for (int k : {5, 6, 10, 14, mulk})
+            for (const char *be : {"auto", "ntt", "fft"}) {
+                const size_t n = size_t(1) << k;
+                const limbs a = rand_limbs(n / 2), b = rand_limbs(n / 2, 1);
+                const limbs l = rand_limbs(n - n / 16), s = rand_limbs(n / 16, 1);
+                const auto o = backend(be);
+                run(("mul_" + std::string(be)).c_str(), n, 1, [&] { auto c = yafftl::multiply(a, b, o); keep(c.data()); });
+                run(("skew_" + std::string(be)).c_str(), n, 1, [&] { auto c = yafftl::multiply(l, s, o); keep(c.data()); });
+            }
+    }
+
+    if (on("multhreads")) { ran = true;
+        for (int k : {12, mulk}) {
+            const size_t n = size_t(1) << k;
+            const limbs a = rand_limbs(n / 2), b = rand_limbs(n / 2, 1);
+            for (unsigned t : {1u, 2u, 4u, 8u, 16u}) {
+                const std::string name = "mul_t=" + std::to_string(t);
+                run(name.c_str(), n, 1, [&] { auto c = yafftl::multiply(a, b, backend("auto", t)); keep(c.data()); });
+            }
+        }
+    }
+
+    // Plan construction: prime search, root finding and twiddle tables.
+    if (on("setup")) { ran = true;
+        for (int k : {10, 16, maxk}) {
+            const size_t n = size_t(1) << k;
+            run("fft_setup", n, 1, [&] { yafftl::FFTPlan p(n); keep(&p); });
+            run("ntt_setup", n, 1, [&] { yafftl::NTTPlan p(n); keep(&p); });
         }
     }
 
